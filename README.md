@@ -11,7 +11,7 @@ strategies through a simulated trading loop with risk limits and a kill switch.
 
 ![Walk-forward validation of RSI on MSFT — five rolling folds comparing in-sample and out-of-sample Sharpe, with each fold's train and test window, selected parameters, and resulting scores](docs/images/walkforward.png)
 
-<sub>Walk-forward validation of RSI on MSFT: five rolling folds, parameters re-optimised on each training window, scored on data the optimiser never saw. Note what the numbers <em>don't</em> establish — a Sharpe from a ~75-bar fold carries a standard error near ±1.8, so per-fold figures are barely distinguishable from noise and test-above-train says more about sample size than about edge. Quantifying that is the platform's next piece of work; see <a href="docs/strategy-validation.md">strategy-validation.md</a>.</sub>
+<sub>Walk-forward validation of RSI on MSFT: five rolling folds, parameters re-optimised on each training window, scored on data the optimiser never saw. Note what the numbers <em>don't</em> establish — a Sharpe from a ~75-bar fold carries a standard error near ±1.8, so per-fold figures are barely distinguishable from noise and test-above-train says more about sample size than about edge. Walk-forward results now carry bootstrap confidence intervals that make that width explicit; see <a href="docs/strategy-validation.md">strategy-validation.md</a>.</sub>
 
 ## Why this repo might interest you
 
@@ -88,7 +88,7 @@ api (FastAPI HTTP layer)
 |------|---------|
 | Rust | stable (edition 2024) |
 | Python | ≥ 3.9 |
-| Node.js | ≥ 16 |
+| Node.js | ^20.19 or ≥ 22.12 (required by Vite 8) |
 | maturin | ≥ 1.0 |
 
 Install Python dependencies: `pip install maturin`
