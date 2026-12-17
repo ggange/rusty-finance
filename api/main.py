@@ -1044,12 +1044,14 @@ async def trade_broker():
 
 @app.get("/trade/soak")
 async def trade_soak(plan_id: str | None = None):
-    """Paper-soak evidence: fill rate, rejections, and realized slippage in bps.
+    """Execution statistics: fill rate, rejections, realized PnL, and the gap
+    between signal price and fill price in bps.
 
-    The backtester assumes a fill at the signal price, so the gap to the actual
-    fill price is the modelling error. Near-zero mean slippage with a high fill
-    rate is the engine validating itself; a persistent adverse skew means the
-    backtest is optimistic (principle 5).
+    Against the simulated brokers the slippage figure is circular: they fill at
+    signal_price × (1 ± slippage), so it returns the configured constant. It
+    also measures from the last bar's close, not the next_open fill the
+    backtester assumes, so it leaves out the overnight gap. See
+    `trading.soak_report` for details.
     """
     from api import trading
 

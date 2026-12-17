@@ -457,12 +457,10 @@ RUSTY_FINANCE_BROKER_SLIPPAGE=0.0008 \
 ## Soak Reporting
 
 Principle 5: a backtest is evidence, not truth, until the same signals have run
-on paper and agreed. `GET /trade/soak` is that comparison.
-
-The backtester assumes a fill at the signal price, so the gap between
-`signal_price` and `avg_fill_price` **is** the modelling error, reported in
-basis points and signed so positive always means "worse than the backtest
-assumed", for both buys and sells.
+on paper and agreed. `GET /trade/soak` reports fills against the signal price:
+the gap between `signal_price` and `avg_fill_price` in basis points, signed so
+positive always means "worse than the signal price" for both buys and sells,
+plus fill rate, rejections and realized PnL.
 
 ```bash
 curl "localhost:8000/trade/soak?plan_id=paper-rsi"
@@ -477,11 +475,20 @@ curl "localhost:8000/trade/soak?plan_id=paper-rsi"
 }
 ```
 
-Near-zero mean slippage with a high fill rate is the engine validating itself.
-A persistent adverse skew means the backtest is optimistic and its results
-should be discounted **before** any capital is risked — that judgement is the
-entire point of the soak, and it needs weeks of calendar time that cannot be
-compressed.
+**Against the bundled brokers this number validates nothing.** The output above
+came from a run with 8 bps of configured slippage, and it returns exactly 8.0
+because the measurement is circular. The simulated brokers fill at
+`signal_price × (1 ± slippage)`, so the soak can only give back the constant it
+was configured with. A real measurement never lands exactly on its own input.
+The reference price is also the wrong one: `signal_price` is the last bar's
+close, but the backtest's default fill timing is `next_open`, so the overnight
+gap is left out. For a loop firing after the close, that gap is the largest part
+of the real modelling error.
+
+What a soak against a simulated venue *does* establish is loop stability,
+scheduler correctness and zero reconciliation drift between ledger and venue.
+Fill realism can only be measured against a real venue. See the correction
+under Soak reporting in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Troubleshooting
 

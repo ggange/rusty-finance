@@ -413,14 +413,15 @@ phrase**, because that's the direction that re-arms capital.
   reason.
 - **Intents** — what the strategy *wanted*, including intents the guardrails
   rejected. This is where you see risk limits doing their job.
-- **Soak** — fill rate, order counts, and realized slippage in bps. **This is
-  the platform grading itself.** The backtester assumes a fill at the signal
-  price; the gap to the actual fill is the modelling error. Near-zero mean
-  slippage with a high fill rate means the backtest is honest. A persistent
-  adverse skew means your backtest is optimistic by that much, and every result
-  in §5 should be discounted accordingly. Note the `note` field: with
-  `paper_sim`, slippage is *configured*, not observed — it only becomes evidence
-  against a real venue.
+- **Soak** — fill rate, order counts, and slippage in bps between the signal
+  price and the fill. **With the bundled brokers the slippage figure is not
+  evidence of anything.** The simulated venues fill at
+  `signal_price × (1 ± slippage)`, so the soak gives back exactly the slippage
+  you configured. It is circular by construction. It also uses the wrong
+  reference price: the signal price is the last bar's close, but the backtest
+  fills at the next bar's open by default, so the overnight gap is left out.
+  The tab is still useful for fill rate and rejections. Only a real venue would
+  make the slippage number measure how realistic the backtest is.
 - **Reconcile** — broker holdings vs our ledger, per symbol, with deltas. Empty
   drift is the good state. Drift means your record of reality is wrong, so every
   decision made from it is suspect. Runs automatically on every tick.
