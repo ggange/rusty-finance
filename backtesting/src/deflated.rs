@@ -62,20 +62,27 @@ pub struct DeflationConfig {
     /// trials than were demonstrably performed would weaken the correction on
     /// request, which is the one direction this module must not allow.
     pub trials_override: Option<usize>,
+    /// Bars per year the trials' Sharpe ratios were annualized at (252
+    /// equities, 365 crypto). Needed to convert back to the per-bar units the
+    /// probabilistic Sharpe ratio is defined in.
+    #[serde(default = "default_periods_per_year")]
+    pub periods_per_year: f64,
 }
+
+fn default_periods_per_year() -> f64 { TRADING_DAYS }
 
 impl Default for DeflationConfig {
     fn default() -> Self {
         // On by default, and for the same reason the bootstrap is: the whole
         // point of principle 7 is that the correction is not opt-in.
-        Self { enabled: true, trials_override: None }
+        Self { enabled: true, trials_override: None, periods_per_year: TRADING_DAYS }
     }
 }
 
 impl DeflationConfig {
     /// Correction disabled, for callers that only want the raw grid.
     pub fn off() -> Self {
-        Self { enabled: false, trials_override: None }
+        Self { enabled: false, ..Default::default() }
     }
 }
 
@@ -225,7 +232,7 @@ pub fn deflate(
     // observations, so the Sharpe it multiplies has to be per-observation.
     // `Metrics` annualises by multiplying by sqrt(252), so dividing inverts it
     // exactly — and the zero-variance sentinel of 0.0 is still 0.0 periodic.
-    let root = TRADING_DAYS.sqrt();
+    let root = cfg.periods_per_year.sqrt();
     let sr_hat = best_sharpe / root;
     let sr_star = expected_max_sharpe / root;
 
@@ -541,7 +548,7 @@ mod tests {
         let plain = deflate(&grid(&sharpes, &returns), &DeflationConfig::default()).unwrap();
         let wide = deflate(
             &grid(&sharpes, &returns),
-            &DeflationConfig { enabled: true, trials_override: Some(5_000) },
+            &DeflationConfig { enabled: true, trials_override: Some(5_000), ..Default::default() },
         )
         .unwrap();
 
@@ -563,7 +570,7 @@ mod tests {
         let returns = returns_with(0.001, 0.01, 400);
         let err = deflate(
             &grid(&[1.5, 0.9, 0.2, -0.1], &returns),
-            &DeflationConfig { enabled: true, trials_override: Some(2) },
+            &DeflationConfig { enabled: true, trials_override: Some(2), ..Default::default() },
         )
         .unwrap_err();
         assert!(err.contains("below the 4 trials actually run"), "unexpected message: {err}");

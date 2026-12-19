@@ -7,8 +7,11 @@ trading loop calls before every submission.
 Two deliberate asymmetries, both in the direction of safety:
 
 * **Guardrails constrain entries, never exits.** A limit exists to stop the
-  system taking on *more* risk. Blocking a sell would strand capital in a
-  position the strategy wants out of, so risk-reducing orders always pass.
+  system taking on *more* risk. Blocking a risk-reducing order would strand
+  capital in a position the strategy wants out of, so those always pass. An
+  order is risk-reducing when the position after it is no larger and on the
+  same side: trimming or closing a long, covering a short. A flip through zero
+  opens new risk and is judged as an entry.
 * **The kill switch halts everything, including exits.** "Kill" means the
   automation stops touching the account entirely and a human takes over —
   a halt that still traded would not be a halt. This is the one case where an
@@ -69,11 +72,19 @@ def evaluate(
     stats: dict,
     kill_switch: dict | None = None,
     require_limits: bool = False,
+    held_qty: float | None = None,
+    allow_short: bool = False,
+    multiplier: float = 1.0,
+    instrument: str = "equity",
 ) -> Decision:
     """Decide whether one order may be submitted.
 
     `stats` is the plan's activity so far today: {"orders", "realized_pnl"}.
     `require_limits` should be True whenever the target broker is live.
+    `held_qty` is the signed position before the order; with it, risk is judged
+    on the position the order leaves behind. Without it (legacy callers), a sell
+    is an exit and a buy's exposure is its own notional. `multiplier` scales
+    quantity to notional (100 for an options contract).
     Returns a Decision; the caller records the reason on the intent either way,
     so a rejection is auditable rather than silent.
     """
@@ -92,13 +103,30 @@ def evaluate(
                 f"live broker requires risk limits; not configured: {', '.join(missing)}",
             )
 
-    # Exits are risk-reducing and are never blocked by a limit.
-    if side == "sell":
-        return Decision(True)
+    if held_qty is None:
+        # Legacy: long-only callers, where a sell can only reduce.
+        if side == "sell":
+            return Decision(True)
+        post = qty
+    else:
+        post = held_qty + (qty if side == "buy" else -qty)
+        same_side = post == 0 or (post > 0) == (held_qty > 0)
+        if abs(post) <= abs(held_qty) and same_side:
+            return Decision(True)  # risk-reducing: never blocked by a limit
+        if instrument == "option" and post < 0:
+            # Long premium only: a written option's loss is unbounded (calls)
+            # or large (puts), and no consent flag unlocks it.
+            return Decision(False, "writing options is not allowed (long premium only)")
+        if post < 0 and not allow_short:
+            return Decision(
+                False, f"order would leave a short of {abs(post):g}; shorting is not enabled"
+            )
 
     max_position_value = limits.get("max_position_value")
     if max_position_value is not None:
-        notional = qty * price
+        # The position the order leaves, not the order: buying $200 on top of
+        # $900 is a $1,100 position.
+        notional = abs(post) * price * multiplier
         if notional > max_position_value:
             return Decision(
                 False,

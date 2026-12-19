@@ -12,6 +12,17 @@ if [ ! -f "$VENV/bin/python" ]; then
   exit 1
 fi
 
+# --- load local secrets/config (gitignored) ---
+# `set -a` exports every assignment so uvicorn inherits them. Values are never
+# echoed: this file holds broker credentials.
+if [ -f "$REPO_ROOT/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$REPO_ROOT/.env"
+  set +a
+  echo "→ Loaded .env"
+fi
+
 # --- cleanup on exit (Ctrl+C, error, or normal exit) ---
 API_PID=""
 cleanup() {

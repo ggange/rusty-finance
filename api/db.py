@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -106,6 +107,13 @@ CREATE TABLE IF NOT EXISTS venue_orders (
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
+-- Monotonic id source for simulated venue order ids. A COUNT(*) over
+-- venue_orders handed two concurrent submits the same id, and the upsert on
+-- venue_orders then silently overwrote the first order.
+CREATE TABLE IF NOT EXISTS venue_order_seq (
+    seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+    broker TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS risk_limits (
     plan_id            TEXT PRIMARY KEY,
     max_position_value REAL,
@@ -131,6 +139,12 @@ _MIGRATIONS = [
         "reached_broker",
         "ALTER TABLE order_intents ADD COLUMN reached_broker INTEGER NOT NULL DEFAULT 0",
     ),
+    # The bar the signal was computed on, so the soak can find the *next* bar's
+    # open — the fill price the backtester assumes.
+    ("order_intents", "signal_date", "ALTER TABLE order_intents ADD COLUMN signal_date TEXT"),
+    # Our idempotency key at the venue. Written before submit, so an order whose
+    # submit call failed mid-flight can still be found and resolved later.
+    ("orders", "client_order_id", "ALTER TABLE orders ADD COLUMN client_order_id TEXT"),
 ]
 
 
@@ -138,8 +152,19 @@ def _db_path() -> Path:
     return Path(os.getenv("RUSTY_FINANCE_DB", "data/runs.db"))
 
 
+# Databases already brought up to the current schema in this process, by
+# resolved path. Every accessor used to re-run the whole CREATE script and the
+# migration PRAGMAs on a fresh connection — dozens of times per tick. Keyed by
+# path (not a bare flag) because tests point RUSTY_FINANCE_DB somewhere new each
+# time, and the file's existence is rechecked in case it was deleted under us.
+_initialized: set[str] = set()
+
+
 async def init_db() -> None:
     path = _db_path()
+    key = str(path.resolve())
+    if key in _initialized and path.exists():
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(path) as conn:
         await conn.executescript(_CREATE_SQL)
@@ -147,27 +172,68 @@ async def init_db() -> None:
             cur = await conn.execute(f"PRAGMA table_info({table})")
             existing = {row[1] for row in await cur.fetchall()}
             if column not in existing:
-                await conn.execute(ddl)
+                try:
+                    await conn.execute(ddl)
+                except aiosqlite.OperationalError as e:
+                    # Concurrent first calls can all see the column missing; the
+                    # loser of that race finds it already added, which is fine.
+                    if "duplicate column name" not in str(e):
+                        raise
         await conn.commit()
+    _initialized.add(key)
+
+
+@asynccontextmanager
+async def _conn(conn: aiosqlite.Connection | None = None):
+    """Yield a connection: the caller's, inside its transaction, or a fresh one.
+
+    A fresh connection commits when the block exits cleanly. A borrowed one is
+    left alone — committing it here would end the caller's transaction early,
+    which is exactly the partial write `transaction()` exists to prevent.
+    """
+    if conn is not None:
+        yield conn
+        return
+    await init_db()
+    async with aiosqlite.connect(_db_path()) as db:
+        db.row_factory = aiosqlite.Row
+        yield db
+        await db.commit()
+
+
+@asynccontextmanager
+async def transaction():
+    """One connection, one atomic commit, for writes that must land together.
+
+    Pass the yielded connection as `conn=` to the writers below. Either all of
+    them commit or, on any exception, none do: an order whose position update
+    failed must not be recorded as filled.
+    """
+    await init_db()
+    async with aiosqlite.connect(_db_path()) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN")
+        try:
+            yield db
+        except BaseException:
+            await db.rollback()
+            raise
+        await db.commit()
 
 
 
 async def save_run(kind: str, config: dict, result: dict) -> int:
-    await init_db()
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn() as db:
         cur = await db.execute(
             "INSERT INTO runs (created_at, kind, config, result) VALUES (?,?,?,?)",
             (ts, kind, json.dumps(config), json.dumps(result)),
         )
-        await db.commit()
         return cur.lastrowid
 
 
 async def list_runs(limit: int = 50) -> list[dict]:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         cur = await db.execute(
             "SELECT id, created_at, kind, config FROM runs ORDER BY id DESC LIMIT ?",
             (limit,),
@@ -185,9 +251,7 @@ async def list_runs(limit: int = 50) -> list[dict]:
 
 
 async def get_run(run_id: int) -> dict | None:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         cur = await db.execute("SELECT * FROM runs WHERE id = ?", (run_id,))
         row = await cur.fetchone()
     if row is None:
@@ -218,9 +282,8 @@ def _row_to_plan(row) -> dict:
 
 async def upsert_plan(plan_id: str, items: list[dict], enabled: bool = True) -> dict:
     """Create or replace a trading plan. created_at survives an update."""
-    await init_db()
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn() as db:
         await db.execute(
             """
             INSERT INTO trade_plans (plan_id, created_at, updated_at, enabled, items)
@@ -232,23 +295,18 @@ async def upsert_plan(plan_id: str, items: list[dict], enabled: bool = True) -> 
             """,
             (plan_id, ts, ts, int(enabled), json.dumps(items)),
         )
-        await db.commit()
     return await get_plan(plan_id)
 
 
 async def get_plan(plan_id: str) -> dict | None:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         cur = await db.execute("SELECT * FROM trade_plans WHERE plan_id=?", (plan_id,))
         row = await cur.fetchone()
     return _row_to_plan(row) if row is not None else None
 
 
 async def list_plans(enabled_only: bool = False) -> list[dict]:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         sql = "SELECT * FROM trade_plans"
         if enabled_only:
             sql += " WHERE enabled=1"
@@ -260,18 +318,14 @@ async def list_plans(enabled_only: bool = False) -> list[dict]:
 
 async def delete_plan(plan_id: str) -> bool:
     """Delete a plan. Returns True if a row was removed."""
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn() as db:
         cur = await db.execute("DELETE FROM trade_plans WHERE plan_id=?", (plan_id,))
-        await db.commit()
         return cur.rowcount > 0
 
 
 async def last_run_of_kind(kind: str) -> dict | None:
     """Most recent entry in `runs` for a given kind — used for scheduler status."""
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         cur = await db.execute(
             "SELECT * FROM runs WHERE kind=? ORDER BY id DESC LIMIT 1", (kind,)
         )
@@ -293,7 +347,11 @@ async def last_run_of_kind(kind: str) -> dict | None:
 # what it actually did. They're separate tables because a rejected intent never
 # becomes an order, and an order can outlive the tick that created it.
 
-OPEN_ORDER_STATUSES = ("accepted", "partially_filled")
+# One definition, owned by the broker module, so the venue's notion of "not
+# finished yet" and the set we re-poll can't drift apart.
+from api.broker import OPEN_STATUSES as _OPEN, fold_fill
+
+OPEN_ORDER_STATUSES = tuple(sorted(_OPEN))
 
 
 async def record_order(
@@ -309,21 +367,22 @@ async def record_order(
     avg_fill_price: float = 0.0,
     reason: str | None = None,
     intent_id: int | None = None,
+    client_order_id: str | None = None,
+    conn: aiosqlite.Connection | None = None,
 ) -> int:
-    await init_db()
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn(conn) as db:
         cur = await db.execute(
             """
             INSERT INTO orders
               (created_at, updated_at, plan_id, symbol, strategy, side, qty, broker,
-               broker_order_id, status, filled_qty, avg_fill_price, reason, intent_id)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               broker_order_id, status, filled_qty, avg_fill_price, reason, intent_id,
+               client_order_id)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (ts, ts, plan_id, symbol, strategy, side, qty, broker, broker_order_id,
-             status, filled_qty, avg_fill_price, reason, intent_id),
+             status, filled_qty, avg_fill_price, reason, intent_id, client_order_id),
         )
-        await db.commit()
         return cur.lastrowid
 
 
@@ -333,25 +392,26 @@ async def update_order_state(
     filled_qty: float,
     avg_fill_price: float,
     reason: str | None = None,
+    broker_order_id: str | None = None,
+    conn: aiosqlite.Connection | None = None,
 ) -> None:
-    await init_db()
+    """Move an order to its latest venue state. A None broker_order_id keeps the
+    stored one — it is only supplied when a write-ahead row first learns it."""
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn(conn) as db:
         await db.execute(
             """
             UPDATE orders
-               SET status=?, filled_qty=?, avg_fill_price=?, reason=?, updated_at=?
+               SET status=?, filled_qty=?, avg_fill_price=?, reason=?, updated_at=?,
+                   broker_order_id=COALESCE(?, broker_order_id)
              WHERE id=?
             """,
-            (status, filled_qty, avg_fill_price, reason, ts, order_id),
+            (status, filled_qty, avg_fill_price, reason, ts, broker_order_id, order_id),
         )
-        await db.commit()
 
 
 async def list_orders(plan_id: str | None = None, limit: int = 50) -> list[dict]:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         if plan_id is not None:
             cur = await db.execute(
                 "SELECT * FROM orders WHERE plan_id=? ORDER BY id DESC LIMIT ?",
@@ -362,12 +422,29 @@ async def list_orders(plan_id: str | None = None, limit: int = 50) -> list[dict]
         return [dict(r) for r in await cur.fetchall()]
 
 
+async def orders_with_intents(plan_id: str | None = None) -> list[dict]:
+    """Every order with the price and bar date of the intent that produced it.
+
+    The soak's slippage measures need both, and the intent is the only record
+    of them every broker shares.
+    """
+    sql = """
+        SELECT o.*, i.price AS signal_price, i.signal_date AS signal_date
+          FROM orders o LEFT JOIN order_intents i ON i.id = o.intent_id
+    """
+    params: tuple = ()
+    if plan_id is not None:
+        sql += " WHERE o.plan_id = ?"
+        params = (plan_id,)
+    async with _conn() as db:
+        cur = await db.execute(sql + " ORDER BY o.id", params)
+        return [dict(r) for r in await cur.fetchall()]
+
+
 async def list_open_orders(plan_id: str | None = None) -> list[dict]:
     """Orders the venue hasn't finished with — these need re-polling each tick."""
-    await init_db()
     placeholders = ",".join("?" * len(OPEN_ORDER_STATUSES))
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         if plan_id is not None:
             cur = await db.execute(
                 f"SELECT * FROM orders WHERE status IN ({placeholders}) AND plan_id=? ORDER BY id",
@@ -387,8 +464,7 @@ async def ledger_by_symbol(plan_id: str | None = None) -> dict[str, float]:
     Broker positions are per symbol, but our ledger is keyed per
     (plan, symbol, strategy) — reconciliation compares at the symbol level.
     """
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn() as db:
         if plan_id is not None:
             cur = await db.execute(
                 "SELECT symbol, SUM(qty) FROM positions WHERE plan_id=? GROUP BY symbol",
@@ -408,10 +484,8 @@ async def ledger_by_symbol(plan_id: str | None = None) -> dict[str, float]:
 async def venue_apply_fill(
     broker: str, symbol: str, side: str, qty: float, price: float
 ) -> None:
-    await init_db()
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         cur = await db.execute(
             "SELECT qty, avg_price FROM venue_positions WHERE broker=? AND symbol=?",
             (broker, symbol),
@@ -420,14 +494,7 @@ async def venue_apply_fill(
         held = float(row["qty"]) if row else 0.0
         avg = float(row["avg_price"]) if row else 0.0
 
-        if side == "buy":
-            total = held + qty
-            avg = ((held * avg) + (qty * price)) / total if total > 0 else 0.0
-            held = total
-        else:
-            held = max(0.0, held - qty)
-            if held == 0:
-                avg = 0.0
+        held, avg, _ = fold_fill(held, avg, side, qty, price)
 
         await db.execute(
             """
@@ -438,13 +505,10 @@ async def venue_apply_fill(
             """,
             (broker, symbol, held, avg, ts),
         )
-        await db.commit()
 
 
 async def venue_positions(broker: str) -> list[dict]:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         cur = await db.execute(
             "SELECT symbol, qty, avg_price FROM venue_positions "
             "WHERE broker=? AND qty != 0 ORDER BY symbol",
@@ -465,9 +529,8 @@ async def venue_record_order(
     signal_price: float | None = None,
     reason: str | None = None,
 ) -> None:
-    await init_db()
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn() as db:
         await db.execute(
             """
             INSERT INTO venue_orders
@@ -482,13 +545,10 @@ async def venue_record_order(
             (broker_order_id, broker, symbol, side, qty, status, filled_qty,
              avg_fill_price, signal_price, reason, ts, ts),
         )
-        await db.commit()
 
 
 async def venue_get_order(broker_order_id: str) -> dict | None:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         cur = await db.execute(
             "SELECT * FROM venue_orders WHERE broker_order_id=?", (broker_order_id,)
         )
@@ -497,9 +557,7 @@ async def venue_get_order(broker_order_id: str) -> dict | None:
 
 
 async def venue_orders_all(broker: str | None = None) -> list[dict]:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         if broker is not None:
             cur = await db.execute("SELECT * FROM venue_orders WHERE broker=?", (broker,))
         else:
@@ -515,8 +573,7 @@ async def total_realized_pnl(plan_id: str | None = None) -> float:
     `order_intents.realized_pnl` instead would report only the portion that
     filled at submit time.
     """
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn() as db:
         sql = "SELECT COALESCE(SUM(amount), 0) FROM realized_pnl_events"
         params: tuple = ()
         if plan_id is not None:
@@ -527,11 +584,32 @@ async def total_realized_pnl(plan_id: str | None = None) -> float:
 
 
 async def venue_next_order_seq(broker: str) -> int:
-    """Monotonic per-broker order counter that survives restart."""
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        cur = await db.execute("SELECT COUNT(*) FROM venue_orders WHERE broker=?", (broker,))
-        return int((await cur.fetchone())[0]) + 1
+    """Monotonic order counter that survives restart and never repeats.
+
+    Allocated by an AUTOINCREMENT insert rather than counting venue_orders, so
+    two submits in flight can't both read the same count. The first allocation
+    on a database that predates this table is seeded past the orders already
+    there, so old ids are never reissued.
+    """
+    async with _conn() as db:
+        cur = await db.execute(
+            """
+            INSERT INTO venue_order_seq (seq, broker)
+            SELECT MAX(
+                COALESCE((SELECT MAX(seq) FROM venue_order_seq), 0),
+                (SELECT COUNT(*) FROM venue_orders WHERE broker=?)
+            ) + 1, ?
+            """,
+            (broker, broker),
+        )
+        return int(cur.lastrowid)
+
+
+async def get_order(order_id: int, conn: aiosqlite.Connection | None = None) -> dict | None:
+    async with _conn(conn) as db:
+        cur = await db.execute("SELECT * FROM orders WHERE id=?", (order_id,))
+        row = await cur.fetchone()
+    return dict(row) if row else None
 
 
 # ─── Risk limits & kill switch ────────────────────────────────────────────────
@@ -559,9 +637,8 @@ async def set_limits(
     max_daily_orders: int | None = None,
 ) -> dict:
     """Set (replacing) the risk limits for a plan. None means 'no limit'."""
-    await init_db()
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn() as db:
         await db.execute(
             """
             INSERT INTO risk_limits
@@ -575,42 +652,33 @@ async def set_limits(
             """,
             (plan_id, max_position_value, max_daily_loss, max_daily_orders, ts),
         )
-        await db.commit()
     return await get_limits_row(plan_id)
 
 
 async def get_limits_row(plan_id: str) -> dict | None:
     """Raw limits stored for exactly this plan_id (no global fallback)."""
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         cur = await db.execute("SELECT * FROM risk_limits WHERE plan_id=?", (plan_id,))
         row = await cur.fetchone()
     return _row_to_limits(row) if row is not None else None
 
 
 async def list_limits() -> list[dict]:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         cur = await db.execute("SELECT * FROM risk_limits ORDER BY plan_id")
         rows = await cur.fetchall()
     return [_row_to_limits(r) for r in rows]
 
 
 async def delete_limits(plan_id: str) -> bool:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn() as db:
         cur = await db.execute("DELETE FROM risk_limits WHERE plan_id=?", (plan_id,))
-        await db.commit()
         return cur.rowcount > 0
 
 
 async def get_kill_switch() -> dict:
     """Current kill-switch state. Absent row means disengaged."""
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         cur = await db.execute("SELECT * FROM kill_switch WHERE id=1")
         row = await cur.fetchone()
     if row is None:
@@ -623,9 +691,8 @@ async def get_kill_switch() -> dict:
 
 
 async def set_kill_switch(engaged: bool, reason: str | None = None) -> dict:
-    await init_db()
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn() as db:
         await db.execute(
             """
             INSERT INTO kill_switch (id, engaged, reason, updated_at)
@@ -637,7 +704,6 @@ async def set_kill_switch(engaged: bool, reason: str | None = None) -> dict:
             """,
             (int(engaged), reason, ts),
         )
-        await db.commit()
     return await get_kill_switch()
 
 
@@ -659,8 +725,7 @@ async def daily_stats(plan_id: str, day: str) -> dict:
     because an exit can realize PnL more than once — partially at submit, and
     again whenever the venue tops the fill up on a later tick.
     """
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn() as db:
         cur = await db.execute(
             """
             SELECT COUNT(*) FROM order_intents
@@ -686,10 +751,8 @@ async def daily_stats(plan_id: str, day: str) -> dict:
 
 # ─── Position ledger ──────────────────────────────────────────────────────────
 
-async def get_position(plan_id: str, symbol: str, strategy: str) -> dict | None:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+async def get_position(plan_id: str, symbol: str, strategy: str, conn: aiosqlite.Connection | None = None) -> dict | None:
+    async with _conn(conn) as db:
         cur = await db.execute(
             "SELECT * FROM positions WHERE plan_id=? AND symbol=? AND strategy=?",
             (plan_id, symbol, strategy),
@@ -702,10 +765,9 @@ async def get_position(plan_id: str, symbol: str, strategy: str) -> dict | None:
 
 async def upsert_position(
     plan_id: str, symbol: str, strategy: str, qty: float, avg_price: float
-) -> None:
-    await init_db()
+, conn: aiosqlite.Connection | None = None) -> None:
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn(conn) as db:
         await db.execute(
             """
             INSERT INTO positions (plan_id, symbol, strategy, qty, avg_price, updated_at)
@@ -717,13 +779,10 @@ async def upsert_position(
             """,
             (plan_id, symbol, strategy, qty, avg_price, ts),
         )
-        await db.commit()
 
 
 async def list_positions(plan_id: str | None = None) -> list[dict]:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         if plan_id is not None:
             cur = await db.execute(
                 "SELECT * FROM positions WHERE plan_id=? ORDER BY symbol",
@@ -749,22 +808,36 @@ async def record_intent(
     status: str,
     realized_pnl: float | None = None,
     reached_broker: bool = False,
+    signal_date: str | None = None,
+    conn: aiosqlite.Connection | None = None,
 ) -> int:
-    await init_db()
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn(conn) as db:
         cur = await db.execute(
             """
             INSERT INTO order_intents
               (created_at, plan_id, symbol, strategy, side, qty, price, signal,
-               reason, status, realized_pnl, reached_broker)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               reason, status, realized_pnl, reached_broker, signal_date)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (ts, plan_id, symbol, strategy, side, qty, price, signal, reason,
-             status, realized_pnl, 1 if reached_broker else 0),
+             status, realized_pnl, 1 if reached_broker else 0, signal_date),
         )
-        await db.commit()
         return cur.lastrowid
+
+
+async def update_intent(
+    intent_id: int,
+    status: str,
+    realized_pnl: float | None = None,
+    conn: aiosqlite.Connection | None = None,
+) -> None:
+    """Settle a write-ahead intent once the venue has answered."""
+    async with _conn(conn) as db:
+        await db.execute(
+            "UPDATE order_intents SET status=?, realized_pnl=? WHERE id=?",
+            (status, realized_pnl, intent_id),
+        )
 
 
 async def record_realized_pnl(
@@ -775,6 +848,7 @@ async def record_realized_pnl(
     amount: float,
     source: str,
     order_id: int | None = None,
+    conn: aiosqlite.Connection | None = None,
 ) -> None:
     """Log a PnL-realizing event on the day it happened.
 
@@ -782,9 +856,8 @@ async def record_realized_pnl(
     'topup' for quantity the venue filled later. Both must be visible to
     `max_daily_loss`, and on their own days.
     """
-    await init_db()
     ts = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(_db_path()) as db:
+    async with _conn(conn) as db:
         await db.execute(
             """
             INSERT INTO realized_pnl_events
@@ -793,13 +866,10 @@ async def record_realized_pnl(
             """,
             (ts, plan_id, symbol, strategy, qty, amount, source, order_id),
         )
-        await db.commit()
 
 
 async def list_intents(plan_id: str | None = None, limit: int = 50) -> list[dict]:
-    await init_db()
-    async with aiosqlite.connect(_db_path()) as db:
-        db.row_factory = aiosqlite.Row
+    async with _conn() as db:
         if plan_id is not None:
             cur = await db.execute(
                 "SELECT * FROM order_intents WHERE plan_id=? ORDER BY id DESC LIMIT ?",

@@ -15,7 +15,7 @@ use crate::data::Candle;
 use crate::engine::{BacktestEngine, BacktestResult, FillTiming};
 use crate::metrics::{Benchmark, Metrics};
 use crate::optimize::{optimize_weights, OptimizerConfig};
-use crate::portfolio::{EquityPoint, ExecutionCosts, Portfolio, TradeRecord};
+use crate::portfolio::{AssetRules, EquityPoint, ExecutionCosts, Portfolio, TradeRecord};
 use crate::risk::RiskMetrics;
 use crate::stats::TRADING_DAYS;
 use crate::strategy::Strategy;
@@ -108,6 +108,8 @@ pub struct PortfolioAsset {
     pub candles: Vec<Candle>,
     /// The (boxed) strategy applied to this asset.
     pub strategy: Box<dyn Strategy>,
+    /// Asset-class rules: lot rounding, shorting, bars per year.
+    pub rules: AssetRules,
 }
 
 /// The result for a single asset within a portfolio run: the full single-asset
@@ -202,11 +204,20 @@ pub fn run_portfolio_with_policy(
 ) -> PortfolioResult {
     let weights: Vec<f64> = assets.iter().map(|a| a.weight).collect();
     let normalized = normalize_weights(&weights);
+    // The portfolio is aggregated on the union of every asset's dates, so it
+    // trades as often as its most frequently priced asset: 365 bars a year as
+    // soon as any crypto is held, 252 for an all-equity book.
+    let periods_per_year = assets
+        .iter()
+        .map(|a| a.rules.periods_per_year)
+        .fold(TRADING_DAYS, f64::max);
 
     let mut asset_results: Vec<AssetResult> = Vec::with_capacity(assets.len());
     for (asset, w) in assets.into_iter().zip(normalized.into_iter()) {
         let allocated_cash = initial_cash * w;
-        let portfolio = Portfolio::new(allocated_cash, asset.symbol.clone()).with_costs(costs.clone());
+        let portfolio = Portfolio::new(allocated_cash, asset.symbol.clone())
+            .with_costs(costs.clone())
+            .with_rules(asset.rules);
         let mut engine = BacktestEngine::new(asset.strategy, portfolio).with_fill_timing(fill_timing);
         engine.run(&asset.candles);
         let mut result = engine.result();
@@ -225,7 +236,9 @@ pub fn run_portfolio_with_policy(
         });
     }
 
-    let agg = aggregate(&asset_results, initial_cash, rebalance.as_ref(), &costs, &policy, bootstrap);
+    let agg = aggregate(
+        &asset_results, initial_cash, rebalance.as_ref(), &costs, &policy, bootstrap, periods_per_year,
+    );
     PortfolioResult {
         equity_curve: agg.equity_curve,
         metrics: agg.metrics,
@@ -262,6 +275,7 @@ fn aggregate(
     costs: &ExecutionCosts,
     policy: &WeightPolicy,
     bootstrap: &BootstrapConfig,
+    periods_per_year: f64,
 ) -> Aggregated {
     // Union of every date that appears in any asset's curve, sorted.
     let mut dates: BTreeMap<NaiveDate, ()> = BTreeMap::new();
@@ -364,7 +378,7 @@ fn aggregate(
             WeightPolicy::Manual => {}
             WeightPolicy::Static { optimizer, warmup } => {
                 if !static_solved && available >= (*warmup).max(2) {
-                    solved = Some(optimize_weights(&window(&raw_returns, available, available), optimizer));
+                    solved = Some(optimize_weights(&window(&raw_returns, available, available), &annualized(optimizer, periods_per_year)));
                     static_solved = true;
                     policy_forces = true;
                 }
@@ -375,7 +389,7 @@ fn aggregate(
                 // estimate from a handful of points — noise that would still
                 // move real capital. Lower `lookback` to start solving sooner.
                 if scheduled && available >= (*lookback).max(2) {
-                    solved = Some(optimize_weights(&window(&raw_returns, available, *lookback), optimizer));
+                    solved = Some(optimize_weights(&window(&raw_returns, available, *lookback), &annualized(optimizer, periods_per_year)));
                 }
             }
         }
@@ -416,13 +430,15 @@ fn aggregate(
     let symbols: Vec<String> = assets.iter().map(|a| a.symbol.clone()).collect();
     // Risk analytics describe the allocation actually in force at the end, which
     // under a solving policy is not the manual weight vector.
-    let risk = RiskMetrics::compute(&symbols, &asset_returns, &targets, &equity_curve);
+    let risk = RiskMetrics::compute_with(
+        &symbols, &asset_returns, &targets, &equity_curve, periods_per_year,
+    );
 
     // Concatenate all trades for portfolio-level trade stats (win_rate, count).
     let all_trades: Vec<TradeRecord> =
         assets.iter().flat_map(|a| a.result.trades.iter().cloned()).collect();
-    let metrics =
-        Metrics::compute(&equity_curve, &all_trades).with_uncertainty(&equity_curve, bootstrap);
+    let metrics = Metrics::compute_with(&equity_curve, &all_trades, periods_per_year)
+        .with_uncertainty(&equity_curve, bootstrap);
 
     // Weighted buy-and-hold: sum each asset's benchmark end NAV.
     let end_nav: f64 = assets
@@ -435,13 +451,19 @@ fn aggregate(
         // `Benchmark::compute`. This sits directly beside `metrics.cagr` in the
         // UI, so a different convention here would make the comparison a lie.
         let periods = (equity_curve.len() - 1) as f64;
-        let cagr = (end_nav / initial_cash).powf(TRADING_DAYS / periods) - 1.0;
+        let cagr = (end_nav / initial_cash).powf(periods_per_year / periods) - 1.0;
         Benchmark { total_return, cagr }
     } else {
         Benchmark { total_return: 0.0, cagr: 0.0 }
     };
 
     Aggregated { equity_curve, metrics, benchmark, risk, rebalance_dates, weight_history }
+}
+
+/// The optimizer config with the portfolio's annualization rate, so its
+/// reported expected volatility and return use the same calendar as the rest.
+fn annualized(cfg: &OptimizerConfig, periods_per_year: f64) -> OptimizerConfig {
+    OptimizerConfig { periods_per_year, ..cfg.clone() }
 }
 
 /// The trailing `size` returns ending at index `end` (exclusive), per asset.
@@ -569,13 +591,13 @@ mod tests {
     #[test]
     fn equal_weight_splits_capital() {
         let assets = vec![
-            PortfolioAsset {
+            PortfolioAsset { rules: AssetRules::default(),
                 symbol: "A".into(),
                 weight: 1.0,
                 candles: candles(&[100.0, 100.0]),
                 strategy: Box::new(ScriptedStrategy::new(vec![Signal::Hold, Signal::Hold])),
             },
-            PortfolioAsset {
+            PortfolioAsset { rules: AssetRules::default(),
                 symbol: "B".into(),
                 weight: 1.0,
                 candles: candles(&[100.0, 100.0]),
@@ -592,13 +614,13 @@ mod tests {
         // A buys and rides 100→150 (allocated 5000 → 10 sh*150 = 7500 wait: 5000/100=50 sh -> 7500)
         // B holds cash at 5000. Portfolio end NAV = 7500 + 5000 = 12500.
         let assets = vec![
-            PortfolioAsset {
+            PortfolioAsset { rules: AssetRules::default(),
                 symbol: "A".into(),
                 weight: 1.0,
                 candles: candles(&[100.0, 150.0]),
                 strategy: Box::new(ScriptedStrategy::new(vec![Signal::Buy, Signal::Hold])),
             },
-            PortfolioAsset {
+            PortfolioAsset { rules: AssetRules::default(),
                 symbol: "B".into(),
                 weight: 1.0,
                 candles: candles(&[100.0, 100.0]),
@@ -625,7 +647,7 @@ mod tests {
             eng.run(&candles(&closes));
             eng.result()
         };
-        let assets = vec![PortfolioAsset {
+        let assets = vec![PortfolioAsset { rules: AssetRules::default(),
             symbol: "X".into(),
             weight: 1.0,
             candles: candles(&closes),
@@ -645,13 +667,13 @@ mod tests {
     #[test]
     fn trades_are_concatenated_across_assets() {
         let assets = vec![
-            PortfolioAsset {
+            PortfolioAsset { rules: AssetRules::default(),
                 symbol: "A".into(),
                 weight: 1.0,
                 candles: candles(&[100.0, 150.0]),
                 strategy: Box::new(ScriptedStrategy::new(vec![Signal::Buy, Signal::Sell])),
             },
-            PortfolioAsset {
+            PortfolioAsset { rules: AssetRules::default(),
                 symbol: "B".into(),
                 weight: 1.0,
                 candles: candles(&[100.0, 150.0]),
@@ -687,13 +709,13 @@ mod tests {
             .collect();
 
         let assets = vec![
-            PortfolioAsset {
+            PortfolioAsset { rules: AssetRules::default(),
                 symbol: "A".into(),
                 weight: 0.6,
                 candles: candles(&closes_a),
                 strategy: Box::new(ScriptedStrategy::new(sig_a)),
             },
-            PortfolioAsset {
+            PortfolioAsset { rules: AssetRules::default(),
                 symbol: "B".into(),
                 weight: 0.4,
                 candles: candles(&closes_b),
@@ -730,13 +752,13 @@ mod tests {
         policy: WeightPolicy,
     ) -> PortfolioResult {
         let assets = vec![
-            PortfolioAsset {
+            PortfolioAsset { rules: AssetRules::default(),
                 symbol: "A".into(),
                 weight: 1.0,
                 candles: long_candles(&switching_prices(n, a.0, a.1, switch_at)),
                 strategy: buy_and_hold(n),
             },
-            PortfolioAsset {
+            PortfolioAsset { rules: AssetRules::default(),
                 symbol: "B".into(),
                 weight: 1.0,
                 candles: long_candles(&switching_prices(n, b.0, b.1, switch_at)),
@@ -1063,7 +1085,7 @@ mod tests {
 
     #[test]
     fn a_single_asset_portfolio_is_unaffected_by_the_policy() {
-        let assets = vec![PortfolioAsset {
+        let assets = vec![PortfolioAsset { rules: AssetRules::default(),
             symbol: "X".into(),
             weight: 1.0,
             candles: long_candles(&switching_prices(200, 0.01, 0.01, 100)),

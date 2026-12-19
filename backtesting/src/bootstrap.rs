@@ -241,6 +241,16 @@ pub fn bootstrap_curve(
     curve: &[EquityPoint],
     cfg: &BootstrapConfig,
 ) -> Result<MetricUncertainty, String> {
+    bootstrap_curve_with(curve, cfg, TRADING_DAYS)
+}
+
+/// [`bootstrap_curve`], annualizing each resample at `periods_per_year` — the
+/// same rate the metrics being bounded were computed at.
+pub fn bootstrap_curve_with(
+    curve: &[EquityPoint],
+    cfg: &BootstrapConfig,
+    periods_per_year: f64,
+) -> Result<MetricUncertainty, String> {
     if curve.len() < 2 {
         return Err(format!(
             "need at least {} returns to bootstrap, got a {}-point curve",
@@ -252,7 +262,7 @@ pub fn bootstrap_curve(
         .windows(2)
         .map(|w| w[1].nav / w[0].nav - 1.0)
         .collect();
-    bootstrap_impl(&returns, curve[0].nav, |i| curve[i].date, cfg)
+    bootstrap_impl(&returns, curve[0].nav, |i| curve[i].date, cfg, periods_per_year)
 }
 
 /// Bootstrap the path metrics from a bare return series.
@@ -266,6 +276,15 @@ pub fn bootstrap_returns(
     returns: &[f64],
     cfg: &BootstrapConfig,
 ) -> Result<MetricUncertainty, String> {
+    bootstrap_returns_with(returns, cfg, TRADING_DAYS)
+}
+
+/// [`bootstrap_returns`] at an explicit annualization rate.
+pub fn bootstrap_returns_with(
+    returns: &[f64],
+    cfg: &BootstrapConfig,
+    periods_per_year: f64,
+) -> Result<MetricUncertainty, String> {
     // Synthetic consecutive dates. `Metrics::compute` reads only NAV levels, a
     // property pinned by `metrics_are_invariant_to_the_curve_dates`.
     let base = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).expect("2000-01-01 is a valid date");
@@ -274,6 +293,7 @@ pub fn bootstrap_returns(
         1.0,
         |i| base + chrono::Duration::days(i as i64),
         cfg,
+        periods_per_year,
     )
 }
 
@@ -282,6 +302,7 @@ fn bootstrap_impl(
     first_nav: f64,
     date_at: impl Fn(usize) -> chrono::NaiveDate,
     cfg: &BootstrapConfig,
+    periods_per_year: f64,
 ) -> Result<MetricUncertainty, String> {
     cfg.validate()?;
     let n = returns.len();
@@ -319,7 +340,7 @@ fn bootstrap_impl(
             synth[k + 1].nav = nav;
         }
 
-        let m = Metrics::compute(&synth, &[]);
+        let m = Metrics::compute_with(&synth, &[], periods_per_year);
         sharpes.push(m.sharpe_ratio);
         sortinos.push(m.sortino_ratio);
         cagrs.push(m.cagr);

@@ -13,6 +13,12 @@ use crate::data::Candle;
 pub trait Strategy {
     /// Evaluate the current bar and return a trading signal.
     fn on_bar(&mut self, candle: &Candle) -> Signal;
+
+    /// Smallest move, as a fraction of NAV, worth trading toward a
+    /// [`Signal::Target`]. Below it the position is left alone, so a strategy
+    /// that holds a constant target does not re-trade every bar's drift. Only
+    /// consulted for `Target` signals; Buy/Sell ignore it.
+    fn rebalance_band(&self) -> f64 { 0.0 }
 }
 
 /// Let a boxed trait object satisfy [`Strategy`] itself, so heterogeneous
@@ -21,6 +27,10 @@ pub trait Strategy {
 impl Strategy for Box<dyn Strategy> {
     fn on_bar(&mut self, candle: &Candle) -> Signal {
         (**self).on_bar(candle)
+    }
+
+    fn rebalance_band(&self) -> f64 {
+        (**self).rebalance_band()
     }
 }
 
@@ -33,5 +43,12 @@ pub enum Signal {
     Sell,
     /// Take no action this bar.
     Hold,
+    /// Hold this fraction of NAV in the asset: 1.0 fully long, 0.0 flat, -1.0
+    /// fully short (where the asset allows shorting). The general form of
+    /// Buy/Sell, for strategies that size, scale in and out, or go short.
+    ///
+    /// Values must be finite and within [-1, 1]; the engine clamps, and the
+    /// Python bindings reject anything else before it gets here.
+    Target(f64),
 }
 

@@ -21,6 +21,8 @@ Every command here is copy-pasteable from the repo root.
 10. [A worked session](#10-a-worked-session-start-to-finish)
 11. [Using the API directly](#11-using-the-api-directly)
 12. [Common mistakes](#12-common-mistakes-this-platform-lets-you-make)
+13. [Writing your own strategy](#13-writing-your-own-strategy)
+14. [Paper trading on Alpaca](#14-paper-trading-on-alpaca)
 
 ---
 
@@ -364,12 +366,13 @@ answers "is this thing OK?", a control column, and live-state tables.
 
 ### The pieces
 
-**Broker** — set by environment variable, one of two:
+**Broker** — set by environment variable, one of three:
 
 | `RUSTY_FINANCE_BROKER` | Behaviour |
 |---|---|
 | `dry_run` (default) | Positions in process memory. Restarting loses the venue's books, so reconcile will report drift — expected, not a bug |
 | `paper_sim` | Persistent simulated venue; books survive restart. **Use this for a soak** |
+| `alpaca_paper` | Alpaca's paper account: real order handling, fake money. See [§14](#14-paper-trading-on-alpaca) |
 
 ```bash
 RUSTY_FINANCE_BROKER=paper_sim \
@@ -380,17 +383,26 @@ RUSTY_FINANCE_BROKER_FILL_RATIO=1.0 \
 
 **A plan** is what gets traded: a `plan_id` plus items of
 `dataset + strategy + cash_allocation`, and an `enabled` flag the scheduler
-respects. Datasets are validated when you save, because the scheduler runs
+respects. Each item can also tick **Allow short** (consent for a Python
+strategy's negative targets; ignored for crypto) and **Trade via options**
+([§14](#14-paper-trading-on-alpaca)). Datasets are validated when you save, because the scheduler runs
 unattended and shouldn't discover a bad path at 16:30.
 
 **A tick** is one pass: for each item, load data, ask the strategy for its
 latest signal, check the ledger for existing exposure, and emit an intent.
 Ticks are idempotent — a second tick while already long does not buy again.
+A Python strategy's target is traded as the difference from what's held, and
+only when that difference is worth more than the item's rebalance band (5% of
+the allocation unless the strategy or item sets one).
 
 **The scheduler** fires the tick automatically. Defaults: `mon-fri` at `16:30`
 `America/New_York`, refreshing bars first. Override with
 `RUSTY_FINANCE_SCHEDULER_{DAYS,HOUR,MINUTE,TZ,REFRESH}`, disable with
-`RUSTY_FINANCE_SCHEDULER=0`.
+`RUSTY_FINANCE_SCHEDULER=0`. That job ticks equity items. Two more run
+alongside it: crypto items daily at 00:05 UTC (`RUSTY_FINANCE_CRYPTO_SCHEDULER_*`;
+crypto trades every day), and options items at 09:35 ET on weekdays
+(`RUSTY_FINANCE_OPTIONS_SCHEDULER_*`), since options orders are only accepted
+in market hours.
 
 **Risk limits** are two layers: a global row and an optional per-plan row
 layered over it *field by field* — a plan setting only `max_position_value`
@@ -562,7 +574,92 @@ Each of these produces a *plausible* number, which is what makes them dangerous.
 
 ---
 
+## 13. Writing your own strategy
+
+The six built-ins are a starting point. To test your own idea, write it as a
+Python class; the full reference is [STRATEGY-SDK.md](STRATEGY-SDK.md).
+
+```bash
+cp strategies/_template.py strategies/mine.py
+```
+
+Open the Portfolio tab. Your class is under **Your strategies** in every
+strategy picker, with a form built from its `params`. The loop is:
+
+1. Edit `strategies/mine.py` and save.
+2. Click **Run** again. The file reloads when it changes; no restart, no rebuild.
+3. Look at the results: the price chart overlays whatever you passed to
+   `self.plot(...)`, and the **exposure** chart under each asset shows the
+   position you actually held, bar by bar. If exposure doesn't look like what
+   you meant, the strategy isn't doing what you think.
+
+A file that fails to load doesn't break anything else. It shows up in the
+picker as "*name* (failed to load)" and can't be chosen. If it was the strategy
+already selected, its traceback appears under the picker; otherwise
+`curl localhost:8000/strategies?reload=1` shows it in the entry's `error`.
+**↻** reloads the list once you've fixed it. An exception *during* a run stops that run and shows your
+traceback in the results panel. It never quietly turns into "hold".
+
+Everything in sections 5–8 applies to your strategy unchanged: bootstrap
+intervals on every metric, the deflated Sharpe on a sweep, walk-forward. Do the
+sweep and the walk-forward *before* you believe a good-looking first run;
+section 12 is about exactly that mistake.
+
+Two things to keep in mind:
+
+- **Return `None` to hold.** Returning `0.5` every bar keeps re-balancing to
+  exactly half as the price moves, which means a small trade most days. Return a
+  number when your view changes, or set `rebalance_band`.
+- **The template's `asset_classes`** decides where it may run. A crypto dataset
+  annualizes over 365 days and trades fractional units; it never goes short.
+
+## 14. Paper trading on Alpaca
+
+The simulated brokers answer "does the loop work?". Alpaca's paper account
+answers "does it work against a real venue's order handling?": real order
+states, real fills at the real next open, real rejections, with no money.
+
+**Setup.** Create paper keys in Alpaca's dashboard (they start with `PK`), then:
+
+```bash
+cp .env.example .env     # gitignored
+# fill in APCA_API_KEY_ID and APCA_API_SECRET_KEY
+RUSTY_FINANCE_BROKER=alpaca_paper make dev
+```
+
+The server refuses to start with missing keys or keys that aren't paper keys.
+There is no setting that points it at a live account. The boot log shows the
+paper account's status and buying power.
+
+**Then, in order:**
+
+1. **Set global risk limits.** With a real venue configured, every order is
+   refused until limits exist. This is deliberate.
+2. **Optionally switch data to Alpaca** so signals and fills come from the same
+   source: `RUSTY_FINANCE_DATA_PROVIDER=alpaca make refresh SYMBOLS="AAPL BTC-USD"`.
+3. **Save a plan** and **Tick** it by hand once. Orders appear in Alpaca's
+   dashboard with IDs starting `rf-`. Equity orders submitted after the close
+   fill at the next open, so expect them to sit as *accepted* overnight.
+4. **Check reconciliation** the next day. It compares Alpaca's positions with
+   the ledger across *all* your plans. If you trade the same symbol by hand in
+   Alpaca's dashboard, that symbol shows drift and the loop stops sending it
+   orders until you reconcile; it won't guess.
+5. **Leave it running** and read the soak panel after a few weeks. The
+   `vs next open` slippage figure compares each fill with the bar open the
+   backtest assumed, which is the comparison that matters.
+
+**Options.** Tick **Trade via options (paper)** on an equity item to express its
+signal through long calls (target above 0) and long puts (below 0, with **Allow
+short**) instead of shares. You choose the expiry window, how far out of the
+money, and when to roll. The banner in the editor is the important part:
+**options are not backtested.** Every number the platform shows you for that
+strategy is the underlying's; an option position can lose its whole premium
+while the underlying merely goes sideways. Writing (selling) options you don't
+hold is refused outright.
+
 ## Where to go next
+
+- `docs/STRATEGY-SDK.md` — writing strategies: the contract, indicators, examples
 
 - `docs/READING-LIST.md` — the theory behind all of the above
 - `docs/ROADMAP.md` — what's built, what's next, and the decision log explaining

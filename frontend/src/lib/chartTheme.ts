@@ -27,6 +27,12 @@ export const SERIES = {
   positive: "#34d399",
 } as const;
 
+/**
+ * Colours for a Python strategy's own plotted series, in order. Chosen to stay
+ * distinct from the candle green/red and from each other on the dark surface.
+ */
+export const PLOT_PALETTE = ["#38bdf8", "#f59e0b", "#a78bfa", "#f472b6", "#2dd4bf", "#facc15"] as const;
+
 /** Standard axis tick styling. Spread into a recharts `tick` prop. */
 export const AXIS_TICK = { fontSize: 11, fill: AXIS_TICK_FILL } as const;
 

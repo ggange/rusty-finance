@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import { PortfolioResultsPanel } from "./PortfolioResultsPanel";
 import { TradeLogTable } from "./TradeLogTable";
 import { MetricCards } from "./MetricCards";
+import { ExposureChart, summarizeExposure } from "./ExposureChart";
+import { PlotLegend } from "./PlotLegend";
 import { candles, portfolioResult } from "../../test/portfolioFixture";
 import type { Metrics, MetricUncertainty } from "../../types/api";
 
@@ -56,6 +58,16 @@ describe("TradeLogTable", () => {
     expect(screen.getByText("$1,468.00")).toBeInTheDocument();
   });
 
+  it("shows a fractional crypto quantity rather than rounding it away", () => {
+    const trades = [
+      { date: "2026-01-02", action: "Buy" as const, qty: 0.01666666, price: 60_000,
+        commission: 0, cash_after: 0.4, pnl: null },
+    ];
+    render(<TradeLogTable trades={trades} />);
+    expect(screen.getByText("Qty")).toBeInTheDocument();
+    expect(screen.getByText("0.01666666")).toBeInTheDocument();
+  });
+
   it("distinguishes buys from sells", () => {
     render(<TradeLogTable trades={portfolioResult.assets[0].trades} />);
     expect(screen.getByText("Buy").className).toContain("emerald");
@@ -99,5 +111,42 @@ describe("MetricCards uncertainty", () => {
     const bounded: Metrics = { ...portfolioResult.metrics, uncertainty };
     render(<MetricCards metrics={bounded} benchmark={benchmark} />);
     expect(screen.getByText("± 10.6pp (1 s.e.)")).toBeInTheDocument();
+  });
+});
+
+describe("ExposureChart", () => {
+  const exposure = [
+    { date: "2026-01-02", exposure: 0 },
+    { date: "2026-01-03", exposure: -0.5 },
+    { date: "2026-01-04", exposure: 0.98 },
+    { date: "2026-01-05", exposure: 0.98 },
+  ];
+
+  it("summarizes time in market, long and short", () => {
+    expect(summarizeExposure(exposure)).toEqual({ long: 0.5, short: 0.25, flat: 0.25, max: 0.98, min: -0.5 });
+  });
+
+  it("states the split under the chart", () => {
+    render(<ExposureChart exposure={exposure} />);
+    expect(screen.getByText(/long 50% of bars/i)).toBeInTheDocument();
+    expect(screen.getByText(/short 25%/i)).toBeInTheDocument();
+  });
+
+  it("says nothing about shorts for a long-only history", () => {
+    render(<ExposureChart exposure={[{ date: "2026-01-02", exposure: 1 }]} />);
+    expect(screen.queryByText(/short/i)).not.toBeInTheDocument();
+  });
+});
+
+describe("PlotLegend", () => {
+  it("lists each plotted series with its colour", () => {
+    render(<PlotLegend names={["fast", "slow"]} />);
+    expect(screen.getByText("fast")).toBeInTheDocument();
+    expect(screen.getByText("slow")).toBeInTheDocument();
+  });
+
+  it("renders nothing without series", () => {
+    const { container } = render(<PlotLegend names={[]} />);
+    expect(container).toBeEmptyDOMElement();
   });
 });

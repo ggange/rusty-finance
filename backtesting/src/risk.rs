@@ -68,6 +68,18 @@ impl RiskMetrics {
         weights: &[f64],
         portfolio_curve: &[EquityPoint],
     ) -> Self {
+        Self::compute_with(symbols, asset_returns, weights, portfolio_curve, TRADING_DAYS)
+    }
+
+    /// [`RiskMetrics::compute`], annualizing covariance and volatility at
+    /// `periods_per_year`.
+    pub fn compute_with(
+        symbols: &[String],
+        asset_returns: &[Vec<f64>],
+        weights: &[f64],
+        portfolio_curve: &[EquityPoint],
+        periods_per_year: f64,
+    ) -> Self {
         let n = symbols.len();
         if n == 0 || asset_returns.is_empty() || portfolio_curve.len() < 2 {
             return Self::empty(symbols);
@@ -113,12 +125,12 @@ impl RiskMetrics {
         // Annualized covariance (×252).
         let covariance: Vec<Vec<f64>> = cov_daily
             .iter()
-            .map(|row| row.iter().map(|&c| c * TRADING_DAYS).collect())
+            .map(|row| row.iter().map(|&c| c * periods_per_year).collect())
             .collect();
 
         // Annualized asset volatility = sqrt(var_daily × 252).
         let asset_volatility: Vec<f64> = (0..n)
-            .map(|i| (cov_daily[i][i] * TRADING_DAYS).sqrt())
+            .map(|i| (cov_daily[i][i] * periods_per_year).sqrt())
             .collect();
 
         // Pearson correlation: corr[i][j] = cov[i][j] / (std_i × std_j).
@@ -181,7 +193,7 @@ impl RiskMetrics {
                         .map(|&r| (r - wmean).powi(2))
                         .sum::<f64>()
                         / ROLLING_WINDOW as f64;
-                    let vol = wvar.sqrt() * TRADING_DAYS.sqrt();
+                    let vol = wvar.sqrt() * periods_per_year.sqrt();
                     RollingPoint { date: portfolio_curve[end].date, value: vol }
                 })
                 .collect()

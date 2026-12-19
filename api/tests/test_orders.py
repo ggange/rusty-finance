@@ -104,11 +104,14 @@ def test_apply_fill_sell_reduces_and_clears():
     assert positions["X"]["avg_price"] == 0.0
 
 
-def test_apply_fill_sell_never_goes_negative():
+def test_apply_fill_oversell_opens_a_short():
+    # The venue books are signed now: selling more than is held leaves the
+    # remainder short at the fill price, the way a margin account would.
     positions = {}
     apply_fill(positions, "X", "buy", 5.0, 100.0)
-    apply_fill(positions, "X", "sell", 50.0, 100.0)
-    assert positions["X"]["qty"] == 0.0
+    apply_fill(positions, "X", "sell", 50.0, 90.0)
+    assert positions["X"]["qty"] == -45.0
+    assert positions["X"]["avg_price"] == 90.0
 
 
 # ─── SimulatedPaperBroker ─────────────────────────────────────────────────────

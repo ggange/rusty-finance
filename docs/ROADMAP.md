@@ -191,7 +191,12 @@ backtest, because it loses money with confidence.
   > re-runs this pass with intervals and multiple-testing corrections, and
   > `docs/strategy-validation.md` carries the caveat until it does.
 
-## Horizon 4 — "Go live (paper first)" ⏸️ PARKED AT SIMULATION
+## Horizon 4 — "Go live (paper first)" ⏸️ PAPER ONLY
+
+> **Update (2026-12-19).** The real broker adapter and the paper soak are back,
+> as an Alpaca **paper** adapter (equities, crypto, long options) that cannot
+> reach a live account. *Go live* stays withdrawn. Reasoning in the decision log
+> ("Paper venue reinstated").
 
 The goal *was* a daily loop that turns a strategy signal into a real (initially
 paper) order, with the state and safety a live system needs.
@@ -313,6 +318,9 @@ Withdrawn (was: next up):
 - ❌ **Go live, small.** Out of scope. This repository is research and
   educational software; the README disclaimer is a design statement, not a
   placeholder.
+
+*Update (2026-12-19): the first two are delivered as a paper-only Alpaca
+adapter; see the decision log.*
 
 If the goal ever changes back to trading real capital, these three items are
 still the right next steps in this order, and guiding principles 5 and 6 still
@@ -750,6 +758,12 @@ since it is the natural forcing function for the shared-clock engine.
   one — the backtest would silently not be the portfolio that was solved for.
   (Horizon 5 item B revisits this deliberately: shorting is a real change to
   `Portfolio`, with borrow cost and margin, not a constraint to relax.)
+  - **Amended (2026-12-19).** `Portfolio` now holds a signed quantity, and a
+    strategy may return a target down to −1. That was needed so user strategies
+    could express short views, and it is deliberately the minimum: no borrow
+    fee, no margin interest, and |target| ≤ 1 caps gross exposure at 1× equity.
+    The weight solvers stay on the simplex. A short-capable *optimizer* still
+    needs the borrow-cost model this note asked for.
 - **Optimizing is cheap; being right is not.** A solve costs 6–15 µs, so
   per-rebalance optimization is free next to the engine (78 solves add ~1 ms to a
   9 ms run). The constraint was never compute. On the real catalog, dynamic
@@ -819,6 +833,39 @@ since it is the natural forcing function for the shared-clock engine.
   state and safety machinery a live system needs. Nothing needs undoing if the
   goal reverts — the three withdrawn items are still the right next steps, in
   the same order, behind the same principle 5 and 6 gates.
+- **Paper venue reinstated; user strategies in Python (2026-12-19).** The
+  2026-08-16 withdrawal argued that a broker adapter exercises no new design
+  and a paper soak measures nothing the replay hadn't. Both were true of the
+  platform as it then was: single-name, all-in/all-out, equities, six built-in
+  strategies. The goal changed to *testing your own strategies across
+  equities, crypto and options*, and with that each argument turns over:
+
+  1. **The adapter now exercises real design.** A venue in another process
+     exposes what an in-process simulator hides. Ticks could run concurrently
+     and double-buy; submit wasn't written ahead, so a timeout after acceptance
+     lost a live order; reconciliation compared one plan with the whole account;
+     the kill switch couldn't cancel an order the venue already held; live
+     sizing was fractional while the backtest used whole shares. All five were
+     fixed, with tests, before the adapter was written. Each was a latent bug in
+     the simulated loop too.
+  2. **Multi-asset changes what a soak measures.** Crypto trades 365 days a
+     year with fractional lots and no shorting; options need market hours,
+     contract selection and a ×100 multiplier. None of that is in the replay.
+  3. **The risk is contained by construction, not by policy.** The trading host
+     is hard-coded to Alpaca's paper endpoint with no override, non-paper keys
+     are refused, and keys never leave the environment and request headers.
+     The public-repository concern from 2026-08-16 is about live-order code;
+     there is none.
+
+  *Go live* stays withdrawn for the original reason. Principle 1 held
+  throughout: Python strategies plug into the bindings crate through a resolver
+  hook, and the core crate gained only engine generality (targets, signed
+  quantities, lot rules, `periods_per_year`), with every built-in strategy's
+  output checked bit-identical by a snapshot test. **Options are deliberately
+  not backtested**: a premium model needs implied-volatility history the
+  platform doesn't have, and a backtest built on assumed vol would be the
+  kind of unbounded number principle 7 exists to stop. The UI says so wherever
+  an options leg appears.
 - **Strategy breadth was never the gap; strategy *class* is (2026-08-16).** The
   obvious response to "six strategies is thin" is a seventh. But all six answer
   the same question — what does this asset's own price history imply — because

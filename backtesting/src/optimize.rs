@@ -67,7 +67,15 @@ pub struct OptimizerConfig {
     pub max_iter: usize,
     /// Convergence tolerance on the weight vector's max element change.
     pub tol: f64,
+    /// Bars per year for annualizing the reported expected return and
+    /// volatility (252 equities, 365 when crypto is in the mix). The solved
+    /// *weights* don't depend on it — every objective is invariant to scaling
+    /// the inputs — only the diagnostics do.
+    #[serde(default = "default_periods_per_year")]
+    pub periods_per_year: f64,
 }
+
+fn default_periods_per_year() -> f64 { TRADING_DAYS }
 
 impl Default for OptimizerConfig {
     fn default() -> Self {
@@ -79,6 +87,7 @@ impl Default for OptimizerConfig {
             max_weight: None,
             max_iter: 500,
             tol: 1e-9,
+            periods_per_year: TRADING_DAYS,
         }
     }
 }
@@ -124,13 +133,18 @@ impl WeightSolution {
 
 /// Annualized mean return per asset, from a daily return series.
 pub fn mean_returns(returns: &[Vec<f64>]) -> Vec<f64> {
+    mean_returns_with(returns, TRADING_DAYS)
+}
+
+/// [`mean_returns`] annualized at `periods_per_year`.
+pub fn mean_returns_with(returns: &[Vec<f64>], periods_per_year: f64) -> Vec<f64> {
     returns
         .iter()
         .map(|r| {
             if r.is_empty() {
                 0.0
             } else {
-                r.iter().sum::<f64>() / r.len() as f64 * TRADING_DAYS
+                r.iter().sum::<f64>() / r.len() as f64 * periods_per_year
             }
         })
         .collect()
@@ -153,6 +167,11 @@ pub fn mean_returns(returns: &[Vec<f64>]) -> Vec<f64> {
 /// with a short history's newest — the worst of the available guesses. Callers
 /// with dates in hand should align before calling and not rely on either.
 pub fn covariance(returns: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    covariance_with(returns, TRADING_DAYS)
+}
+
+/// [`covariance`] annualized at `periods_per_year`.
+pub fn covariance_with(returns: &[Vec<f64>], periods_per_year: f64) -> Vec<Vec<f64>> {
     let n = returns.len();
     if n == 0 {
         return Vec::new();
@@ -175,7 +194,7 @@ pub fn covariance(returns: &[Vec<f64>]) -> Vec<Vec<f64>> {
                 .map(|k| (aligned[i][k] - means[i]) * (aligned[j][k] - means[j]))
                 .sum::<f64>()
                 / t as f64
-                * TRADING_DAYS;
+                * periods_per_year;
             cov[i][j] = c;
             cov[j][i] = c;
         }
@@ -439,14 +458,14 @@ pub fn optimize_weights(returns: &[Vec<f64>], cfg: &OptimizerConfig) -> WeightSo
     }
     if n == 1 {
         let mut sol = WeightSolution::degenerate(1);
-        sol.expected_return = mean_returns(returns)[0];
-        sol.expected_volatility = covariance(returns)[0][0].max(0.0).sqrt();
+        sol.expected_return = mean_returns_with(returns, cfg.periods_per_year)[0];
+        sol.expected_volatility = covariance_with(returns, cfg.periods_per_year)[0][0].max(0.0).sqrt();
         return sol;
     }
 
-    let raw_cov = covariance(returns);
+    let raw_cov = covariance_with(returns, cfg.periods_per_year);
     let cov = shrink_covariance(&raw_cov, cfg.shrinkage);
-    let mu = mean_returns(returns);
+    let mu = mean_returns_with(returns, cfg.periods_per_year);
 
     // An all-zero diagonal means no asset moved in the window; there is nothing
     // to optimize over.

@@ -11,18 +11,24 @@ import { StatusPill } from "../ui/StatusPill";
 import type {
   Dataset,
   StrategyMeta,
+  ParamValue,
   StrategyRequest,
   StrategyType,
+  OptionsLeg,
   TradePlan,
   TradePlanItem,
 } from "../../types/api";
+
+const DEFAULT_LEG: OptionsLeg = { dte_min: 20, dte_max: 45, moneyness_pct: 0, roll_dte: 7 };
 
 interface DraftItem {
   id: string;
   dataset: string;
   strategyType: StrategyType | null;
-  params: Record<string, number>;
+  params: Record<string, ParamValue>;
   cashAllocation: number;
+  allowShort: boolean;
+  options: OptionsLeg | null;
 }
 
 let seq = 0;
@@ -34,6 +40,8 @@ function newItem(dataset: string, strategies: StrategyMeta[]): DraftItem {
     strategyType: meta?.type ?? null,
     params: Object.fromEntries((meta?.params ?? []).map((p) => [p.name, p.default])),
     cashAllocation: 10_000,
+    allowShort: false,
+    options: null,
   };
 }
 
@@ -53,8 +61,10 @@ function fromPlan(plan: TradePlan, strategies: StrategyMeta[]): DraftItem[] {
       id: `item-${++seq}`,
       dataset: it.dataset,
       strategyType: known ? type : (strategies[0]?.type ?? null),
-      params: params as Record<string, number>,
+      params: params as Record<string, ParamValue>,
       cashAllocation: it.cash_allocation,
+      allowShort: Boolean(it.allow_short),
+      options: it.options ?? null,
     };
   });
 }
@@ -123,6 +133,8 @@ export function PlanEditor({
         dataset: it.dataset,
         strategy,
         cash_allocation: it.cashAllocation,
+        allow_short: it.allowShort,
+        options: it.options,
       });
     }
     if (payload.length === 0) return;
@@ -250,6 +262,62 @@ export function PlanEditor({
                 update(item.id, { params: { ...item.params, [name]: v } })
               }
             />
+            <div className="flex flex-wrap gap-4 text-xs text-slate-300">
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={item.allowShort}
+                  onChange={(e) => update(item.id, { allowShort: e.target.checked })}
+                />
+                Allow short
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={item.options !== null}
+                  onChange={(e) =>
+                    update(item.id, { options: e.target.checked ? { ...DEFAULT_LEG } : null })
+                  }
+                />
+                Trade via options (paper)
+              </label>
+            </div>
+
+            {item.options && (
+              <div className="space-y-2 rounded border border-amber-900/60 bg-amber-950/30 p-2">
+                <p className="text-xs text-amber-300">
+                  Options are not backtested: results shown for this strategy are the
+                  underlying's. Long calls/puts only, on the Alpaca paper venue, placed
+                  after the open.
+                </p>
+                <div className="grid grid-cols-4 gap-2">
+                  {(
+                    [
+                      ["dte_min", "Min DTE", 1],
+                      ["dte_max", "Max DTE", 1],
+                      ["roll_dte", "Roll DTE", 1],
+                      ["moneyness_pct", "OTM %", 0.01],
+                    ] as const
+                  ).map(([key, label, step]) => (
+                    <Field key={key} label={label} htmlFor={`${item.id}-${key}`}>
+                      <Input
+                        id={`${item.id}-${key}`}
+                        size="sm"
+                        type="number"
+                        min={0}
+                        step={step}
+                        value={item.options![key]}
+                        onChange={(e) =>
+                          update(item.id, {
+                            options: { ...item.options!, [key]: Number(e.target.value) },
+                          })
+                        }
+                      />
+                    </Field>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         ))}
 

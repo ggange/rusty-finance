@@ -195,13 +195,13 @@ fn sma_crossover_buy_precedes_sell() {
 fn portfolio_of_two_assets_aggregates_curve_and_breakdown() {
     let candles = load_fixture("synthetic_30.csv");
     let assets = vec![
-        PortfolioAsset {
+        PortfolioAsset { rules: Default::default(),
             symbol: "MA".to_string(),
             weight: 1.0,
             candles: candles.clone(),
             strategy: Box::new(MovingAverageCrossover::new(MAType::SMA, 3, 5)),
         },
-        PortfolioAsset {
+        PortfolioAsset { rules: Default::default(),
             symbol: "RSI".to_string(),
             weight: 1.0,
             candles: candles.clone(),

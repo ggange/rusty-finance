@@ -45,7 +45,10 @@ export function SoakPanel({ soak, broker }: SoakPanelProps) {
   }
 
   const slip = soak.slippage_bps;
-  const simulated = !broker?.is_live;
+  // `simulated`, not `!is_live`: a paper venue is neither live nor simulated,
+  // and its fills are real market evidence.
+  const simulated = broker?.simulated ?? true;
+  const nextOpen = slip.vs_next_open;
 
   return (
     <div className="space-y-3">
@@ -71,6 +74,18 @@ export function SoakPanel({ soak, broker }: SoakPanelProps) {
           label="Worst slippage"
           value={slip.worst === null ? "—" : `${formatNum(slip.worst, 2)} bps`}
           className={slip.worst !== null && slip.worst > 0 ? "text-amber-300" : "text-emerald-400"}
+        />
+        <Stat
+          label="vs next open"
+          value={nextOpen.mean === null ? "—" : `${formatNum(nextOpen.mean, 2)} bps`}
+          className={
+            nextOpen.mean !== null && nextOpen.mean > 0 ? "text-amber-300" : "text-emerald-400"
+          }
+          hint={
+            nextOpen.samples === 0
+              ? "needs the bar after each signal"
+              : `${formatInt(nextOpen.samples)} sample${nextOpen.samples === 1 ? "" : "s"} · what the backtest assumed`
+          }
         />
         <Stat
           label="Realized P&L"

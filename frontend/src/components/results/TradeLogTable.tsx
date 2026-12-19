@@ -1,4 +1,4 @@
-import { formatCurrency, formatInt, signClass } from "../../lib/format";
+import { formatCurrency, formatQty, signClass } from "../../lib/format";
 import { Table, Td, Th, Tr } from "../ui/Table";
 import type { Trade } from "../../types/api";
 
@@ -21,7 +21,7 @@ export function TradeLogTable({ trades }: TradeLogTableProps) {
         <>
           <Th>Date</Th>
           <Th>Action</Th>
-          <Th align="right">Shares</Th>
+          <Th align="right">Qty</Th>
           <Th align="right">Price</Th>
           <Th align="right">Commission</Th>
           <Th align="right">Cash After</Th>
@@ -40,7 +40,7 @@ export function TradeLogTable({ trades }: TradeLogTableProps) {
             {t.action}
           </Td>
           <Td align="right" numeric>
-            {formatInt(t.shares)}
+            {formatQty(t.qty, 8)}
           </Td>
           <Td align="right" numeric>
             {formatCurrency(t.price)}

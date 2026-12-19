@@ -127,6 +127,21 @@ describe("SoakPanel", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("drops the simulator caveat for a paper venue, which is not live", () => {
+    // Alpaca paper: no money moves, but fills are real market evidence.
+    const paperVenue = { ...liveBroker, is_live: false, simulated: false };
+    render(<SoakPanel soak={soak} broker={paperVenue} />);
+    expect(
+      screen.queryByText(/not a market telling you something/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows slippage against the next open the backtest assumed", () => {
+    render(<SoakPanel soak={soak} broker={paperBroker} />);
+    expect(screen.getByText("vs next open")).toBeInTheDocument();
+    expect(screen.getByText("12.50 bps")).toBeInTheDocument();
+  });
+
   it("explains that metrics need at least one order", () => {
     render(<SoakPanel soak={{ ...soak, orders: 0 }} broker={paperBroker} />);
     expect(screen.getByText(/no orders submitted yet/i)).toBeInTheDocument();

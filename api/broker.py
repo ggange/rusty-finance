@@ -22,31 +22,64 @@ logger = logging.getLogger(__name__)
 
 # Terminal states — an order in one of these will never change again.
 TERMINAL_STATUSES = frozenset({"filled", "rejected", "canceled"})
-OPEN_STATUSES = frozenset({"accepted", "partially_filled"})
+# Not finished: re-polled every tick. "submitting" is our own write-ahead state —
+# the row exists, the venue call has not (yet) confirmed. It is open so a submit
+# that failed mid-flight is resolved on the next tick instead of forgotten.
+OPEN_STATUSES = frozenset({"submitting", "accepted", "partially_filled"})
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Below this a position is flat: float residue from fractional fills.
+QTY_EPSILON = 1e-12
+
+
+def fold_fill(
+    held: float, avg_price: float, side: str, qty: float, price: float
+) -> tuple[float, float, float | None]:
+    """Apply one fill to a signed position: (new_qty, new_avg_price, realized_pnl).
+
+    Positive quantities are long, negative short. A fill in the position's own
+    direction (or from flat) adds at a weighted average price and realizes
+    nothing. A fill against it closes up to the held size, realizing
+    (price - avg) × closed × sign(held), and any remainder opens a new position
+    the other way at the fill price. The same rule as the backtest engine's
+    `Portfolio::fill`, minus commission, which the ledger doesn't carry.
+
+    The one fold for our ledger, the simulated venues' books and realized PnL,
+    so the three can't disagree about what a fill did.
+    """
+    if qty <= 0:
+        return held, avg_price, None
+    direction = 1.0 if side == "buy" else -1.0
+    if abs(held) < QTY_EPSILON or (held > 0) == (direction > 0):
+        new = held + direction * qty
+        avg = (abs(held) * avg_price + qty * price) / abs(new)
+        return new, avg, None
+
+    closing = min(qty, abs(held))
+    pnl = (price - avg_price) * closing * (1.0 if held > 0 else -1.0)
+    remaining = held + direction * closing
+    opening = qty - closing
+    if opening > QTY_EPSILON:
+        return direction * opening, price, pnl
+    if abs(remaining) < QTY_EPSILON:
+        return 0.0, 0.0, pnl
+    return remaining, avg_price, pnl
+
+
 def apply_fill(
     positions: dict[str, dict], symbol: str, side: str, qty: float, price: float
 ) -> None:
-    """Fold a fill into an in-memory position map, weighting the average price.
+    """Fold a fill into an in-memory position map (signed; shorts allowed).
 
     Shared by the simulated brokers so they model holdings the same way; a real
     adapter reports positions from the venue instead of computing them.
     """
     pos = positions.setdefault(symbol, {"symbol": symbol, "qty": 0.0, "avg_price": 0.0})
-    if side == "buy":
-        total = pos["qty"] + qty
-        if total > 0:
-            pos["avg_price"] = (pos["qty"] * pos["avg_price"] + qty * price) / total
-        pos["qty"] = total
-    else:
-        pos["qty"] = max(0.0, pos["qty"] - qty)
-        if pos["qty"] == 0:
-            pos["avg_price"] = 0.0
+    pos["qty"], pos["avg_price"], _ = fold_fill(pos["qty"], pos["avg_price"], side, qty, price)
 
 
 @dataclass
@@ -58,6 +91,13 @@ class OrderIntent:
     reason: str
     strategy: str
     ts: str = field(default_factory=_now)
+    # Our idempotency key, assigned and persisted *before* submit so an order
+    # whose submit call never returned can still be looked up at the venue.
+    client_order_id: str | None = None
+    # "equity" | "crypto" | "option": decides order type and time-in-force.
+    asset_class: str = "equity"
+    # Set for limit orders (options trade at mid); None is a market order.
+    limit_price: float | None = None
 
 
 @dataclass
@@ -99,6 +139,17 @@ class Broker(ABC):
 
     name: str = "broker"
     is_live: bool = False
+    # True when fills are computed by us rather than reported by a venue. The
+    # soak's slippage figure is circular against a simulated broker, and the UI
+    # says so based on this — not on `is_live`, since a paper venue is neither
+    # live nor simulated.
+    simulated: bool = True
+
+    @property
+    def requires_limits(self) -> bool:
+        """Whether the fail-closed risk check applies. Defaults to `is_live`;
+        an adapter may opt in earlier (a paper venue that rehearses live)."""
+        return self.is_live
 
     @abstractmethod
     async def submit(self, intent: OrderIntent) -> BrokerOrder:
@@ -111,6 +162,25 @@ class Broker(ABC):
     @abstractmethod
     async def list_positions(self) -> list[dict]:
         """Venue-reported holdings as [{symbol, qty, avg_price}] — for reconciliation."""
+
+    async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder | None:
+        """Find an order by our idempotency key. None if the venue never saw it.
+
+        Used to resolve a write-ahead order whose submit call failed: the venue
+        may have accepted it even though we never heard back.
+        """
+        return None
+
+    async def cancel_open_orders(self) -> list[str]:
+        """Cancel every order the venue is still working; return their ids.
+
+        Called when the kill switch is engaged. A venue that fills instantly
+        holds nothing open, so the default cancels nothing.
+        """
+        return []
+
+    async def close(self) -> None:
+        """Release network resources. Called once at shutdown."""
 
 
 class DryRunBroker(Broker):
@@ -125,6 +195,7 @@ class DryRunBroker(Broker):
 
     def __init__(self) -> None:
         self._orders: dict[str, BrokerOrder] = {}
+        self._by_client: dict[str, str] = {}
         self._positions: dict[str, dict] = {}
         self._ids = count(1)
 
@@ -141,11 +212,17 @@ class DryRunBroker(Broker):
             avg_fill_price=intent.price,
         )
         self._orders[order.broker_order_id] = order
+        if intent.client_order_id:
+            self._by_client[intent.client_order_id] = order.broker_order_id
         apply_fill(self._positions, intent.symbol, intent.side, intent.qty, intent.price)
         return order
 
     async def get_order(self, broker_order_id: str) -> BrokerOrder | None:
         return self._orders.get(broker_order_id)
+
+    async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder | None:
+        oid = self._by_client.get(client_order_id)
+        return self._orders.get(oid) if oid else None
 
     async def list_positions(self) -> list[dict]:
         return [p for p in self._positions.values() if p["qty"] != 0]
@@ -258,11 +335,14 @@ class SimulatedPaperBroker(Broker):
         self.reject_symbols = set(reject_symbols or ())
         self.slippage = slippage
         self._orders: dict[str, BrokerOrder] = {}
+        self._by_client: dict[str, str] = {}
         self._positions: dict[str, dict] = {}
         self._ids = count(1)
 
     async def submit(self, intent: OrderIntent) -> BrokerOrder:
         oid = f"sim-{next(self._ids)}"
+        if intent.client_order_id:
+            self._by_client[intent.client_order_id] = oid
 
         if intent.symbol in self.reject_symbols:
             order = BrokerOrder(oid, "rejected", reason="symbol rejected by venue")
@@ -290,6 +370,10 @@ class SimulatedPaperBroker(Broker):
     async def get_order(self, broker_order_id: str) -> BrokerOrder | None:
         return self._orders.get(broker_order_id)
 
+    async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder | None:
+        oid = self._by_client.get(client_order_id)
+        return self._orders.get(oid) if oid else None
+
     async def list_positions(self) -> list[dict]:
         return [p for p in self._positions.values() if p["qty"] != 0]
 
@@ -299,6 +383,7 @@ class SimulatedPaperBroker(Broker):
 BROKERS = {
     "dry_run": DryRunBroker,
     "paper_sim": PersistentPaperBroker,
+    "alpaca_paper": None,  # built by make_broker from env credentials (api.alpaca)
 }
 
 
@@ -333,8 +418,48 @@ def make_broker() -> Broker:
     is one environment variable rather than an edit in several places.
     """
     cfg = broker_config()
+    if cfg["kind"] == "alpaca_paper":
+        # No fallback: missing or non-paper credentials raise, rather than
+        # quietly trading somewhere other than where the operator asked.
+        from api.alpaca import AlpacaPaperBroker
+
+        return AlpacaPaperBroker.from_env()
     if cfg["kind"] == "paper_sim":
         return PersistentPaperBroker(
             fill_ratio=cfg["fill_ratio"], slippage=cfg["slippage"]
         )
     return DryRunBroker()
+
+
+_broker: Broker | None = None
+
+
+def get_broker() -> Broker:
+    """The process-wide broker, built on first use.
+
+    One instance per process: an in-memory venue (DryRunBroker) keeps its books
+    between requests instead of reporting an empty account on every call, and a
+    network adapter reuses one connection pool. Callers that need a specific
+    broker (tests, tools) construct one directly instead.
+    """
+    global _broker
+    if _broker is None:
+        _broker = make_broker()
+    return _broker
+
+
+def reset_broker() -> None:
+    """Forget the cached broker so the next `get_broker()` rebuilds it from env.
+
+    For tests and config changes. Does not close it — use `close_broker()`.
+    """
+    global _broker
+    _broker = None
+
+
+async def close_broker() -> None:
+    """Close and forget the cached broker. Called from the app's shutdown."""
+    global _broker
+    if _broker is not None:
+        await _broker.close()
+        _broker = None

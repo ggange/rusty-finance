@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use crate::data::Candle;
 use crate::strategy::{Signal, Strategy};
-use crate::portfolio::{EquityPoint, Portfolio, TradeRecord};
+use crate::portfolio::{EquityPoint, ExposurePoint, Portfolio, TradeRecord};
 use crate::metrics::{Benchmark, Metrics};
 
 /// Controls whether a signal generated on bar N is filled at bar N's close
@@ -37,6 +37,8 @@ pub struct BacktestResult {
     pub metrics: Metrics,
     /// Buy-and-hold benchmark over the same period (total_return and CAGR).
     pub benchmark: Benchmark,
+    /// Fraction of NAV held at each bar's close (signed), one point per bar.
+    pub exposure: Vec<ExposurePoint>,
 }
 
 /// Drives a backtest by feeding candles to a [`Strategy`] and executing signals
@@ -81,11 +83,7 @@ impl<S: Strategy> BacktestEngine<S> {
             self.last_price = Some(candle.close);
 
             let signal = self.strategy.on_bar(candle);
-            match signal {
-                Signal::Buy  => self.portfolio.execute_buy(candle.close, candle.date),
-                Signal::Sell => self.portfolio.execute_sell(candle.close, candle.date),
-                Signal::Hold => (),
-            }
+            self.execute(signal, candle.close, candle.date);
             self.portfolio.record_nav(candle.close, candle.date);
         }
     }
@@ -98,11 +96,7 @@ impl<S: Strategy> BacktestEngine<S> {
 
             // Execute the signal buffered from the previous bar, at this bar's open.
             if let Some(sig) = pending.take() {
-                match sig {
-                    Signal::Buy  => self.portfolio.execute_buy(candle.open, candle.date),
-                    Signal::Sell => self.portfolio.execute_sell(candle.open, candle.date),
-                    Signal::Hold => (),
-                }
+                self.execute(sig, candle.open, candle.date);
             }
 
             // Generate a new signal for this bar.
@@ -118,13 +112,31 @@ impl<S: Strategy> BacktestEngine<S> {
         }
     }
 
+    fn execute(&mut self, signal: Signal, price: f64, date: chrono::NaiveDate) {
+        match signal {
+            Signal::Buy => self.portfolio.execute_buy(price, date),
+            Signal::Sell => self.portfolio.execute_sell(price, date),
+            Signal::Target(t) => {
+                let band = self.strategy.rebalance_band();
+                self.portfolio.execute_target(t, price, band, date)
+            }
+            Signal::Hold => (),
+        }
+    }
+
     /// Consume the engine and return the full result including metrics and benchmark.
+    ///
+    /// Metrics and benchmark are annualized at the portfolio's
+    /// [`AssetRules::periods_per_year`](crate::portfolio::AssetRules).
     pub fn result(self) -> BacktestResult {
-        let metrics = Metrics::compute(self.portfolio.equity_curve(), self.portfolio.trades());
+        let rules = *self.portfolio.rules();
+        let metrics = Metrics::compute_with(
+            self.portfolio.equity_curve(), self.portfolio.trades(), rules.periods_per_year,
+        );
         let benchmark = match (self.first_price, self.last_price) {
-            (Some(first), Some(last)) => Benchmark::compute(
+            (Some(first), Some(last)) => Benchmark::compute_for(
                 self.portfolio.initial_cash, first, last,
-                self.portfolio.equity_curve().len(),
+                self.portfolio.equity_curve().len(), &rules,
             ),
             _ => Benchmark { total_return: 0.0, cagr: 0.0 },
         };
@@ -133,6 +145,7 @@ impl<S: Strategy> BacktestEngine<S> {
             trades: self.portfolio.trades().to_vec(),
             metrics,
             benchmark,
+            exposure: self.portfolio.exposure().to_vec(),
         }
     }
 }
@@ -319,5 +332,45 @@ mod tests {
     #[test]
     fn fill_timing_default_is_next_open() {
         assert_eq!(FillTiming::default(), FillTiming::NextOpen);
+    }
+
+    // ─── Target signals and asset rules ──────────────────────────────────────
+
+    #[test]
+    fn target_signal_fills_at_next_open_like_buy() {
+        let candles = vec![candle_oc(90.0, 100.0, 1), candle_oc(110.0, 150.0, 2)];
+        let strategy = MockStrategy::new(vec![Signal::Target(0.5), Signal::Hold]);
+        let mut engine = BacktestEngine::new(strategy, Portfolio::new(1000.0, "T".into()));
+        engine.run(&candles);
+        let r = engine.result();
+        assert_eq!(r.trades.len(), 1);
+        assert_eq!(r.trades[0].price, 110.0);
+        assert_eq!(r.trades[0].qty, 4.0); // 0.5 * 1000 / 110 = 4.5 → 4
+    }
+
+    #[test]
+    fn result_reports_one_exposure_point_per_bar() {
+        let r = run(vec![Signal::Buy, Signal::Hold, Signal::Sell], &[100.0; 3], 1000.0);
+        let e: Vec<f64> = r.exposure.iter().map(|p| p.exposure).collect();
+        assert_eq!(e, vec![1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn crypto_rules_annualize_at_365() {
+        use crate::portfolio::AssetRules;
+        // Same curve, two calendars: only the annualization should differ.
+        let closes: Vec<f64> = (0..30).map(|i| 100.0 * (1.0 + 0.01 * ((i % 3) as f64 - 1.0))).collect();
+        let make = |rules: AssetRules| {
+            let strategy = MockStrategy::new(vec![Signal::Buy]);
+            let pf = Portfolio::new(1000.0, "X".into()).with_rules(rules);
+            let mut eng = BacktestEngine::new(strategy, pf).with_fill_timing(FillTiming::Close);
+            let candles: Vec<Candle> = closes.iter().enumerate().map(|(i, &c)| candle(c, i as u32 + 1)).collect();
+            eng.run(&candles);
+            eng.result()
+        };
+        let eq = make(AssetRules { lot: crate::portfolio::LotRule::Fractional { increment: 1e-8 }, ..AssetRules::equity() });
+        let cr = make(AssetRules::crypto());
+        let ratio = cr.metrics.annualized_volatility / eq.metrics.annualized_volatility;
+        assert!((ratio - (365.0f64 / 252.0).sqrt()).abs() < 1e-9, "ratio {ratio}");
     }
 }

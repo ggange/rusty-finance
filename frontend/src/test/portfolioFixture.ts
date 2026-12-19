@@ -57,11 +57,16 @@ export const portfolioResult: PortfolioResponse = {
         { date: "2026-01-03", nav: 52_000 },
         { date: "2026-01-04", nav: 51_600 },
       ],
+      exposure: [
+        { date: "2026-01-02", exposure: 0.98 },
+        { date: "2026-01-03", exposure: 0.98 },
+        { date: "2026-01-04", exposure: 0 },
+      ],
       trades: [
         {
           date: "2026-01-02",
           action: "Buy",
-          shares: 490,
+          qty: 490,
           price: 102,
           commission: 1,
           cash_after: 20,
@@ -70,7 +75,7 @@ export const portfolioResult: PortfolioResponse = {
         {
           date: "2026-01-04",
           action: "Sell",
-          shares: 490,
+          qty: 490,
           price: 105,
           commission: 1,
           cash_after: 51_450,

@@ -23,8 +23,9 @@ export function ParamRangeGrid({
   return (
     <div className="space-y-4">
       {params.map((p) => {
-        const rng = ranges[p.name] ?? { min: p.default, max: p.default, step: 1 };
-        const fields: Array<{ key: keyof ParamRange; label: string; min: number }> = [
+        const d = Number(p.default);
+        const rng = ranges[p.name] ?? { min: d, max: d, step: 1 };
+        const fields: Array<{ key: keyof ParamRange; label: string; min?: number }> = [
           { key: "min", label: "Min", min: p.min },
           { key: "max", label: "Max", min: p.min },
           { key: "step", label: "Step", min: 0.001 },

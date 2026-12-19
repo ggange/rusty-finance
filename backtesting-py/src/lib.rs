@@ -1,14 +1,17 @@
+mod pystrategy;
+
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use pystrategy::{is_python_spec, Ctx};
 use backtesting::{
     bootstrap::BootstrapConfig,
     data::{Candle, CSVDataSource, DataSource},
     deflated::{deflate, DeflationConfig, SelectionCorrection, Trial},
     engine::{BacktestEngine, FillTiming},
     metrics::Metrics,
-    portfolio::{ExecutionCosts, Portfolio},
+    portfolio::{AssetRules, ExecutionCosts, Portfolio},
     optimize::{optimize_weights as optimize_weights_core, OptimizerConfig},
     portfolio_backtest::{
         run_portfolio_with_policy, PortfolioAsset, RebalanceConfig, WeightPolicy,
@@ -42,8 +45,12 @@ struct AssetIn {
     symbol: String,
     #[serde(default)]
     weight: Option<f64>,
-    strategy: StrategySpec,
+    /// A built-in spec or a `py:` Python strategy spec.
+    strategy: serde_json::Value,
     candles: Vec<Candle>,
+    /// "equity" (default) or "crypto".
+    #[serde(default)]
+    asset_class: Option<String>,
 }
 
 /// Top-level portfolio request envelope sent from Python.
@@ -101,6 +108,28 @@ fn build_strategy(spec: StrategySpec) -> PyResult<Box<dyn Strategy>> {
     })
 }
 
+/// Build any strategy from a JSON spec: a `py:` Python strategy through the
+/// call's [`Ctx`], anything else as a built-in.
+fn build_any(ctx: &Ctx, spec: &serde_json::Value) -> PyResult<Box<dyn Strategy>> {
+    if is_python_spec(spec) {
+        return ctx.build_python(spec);
+    }
+    let native: StrategySpec = serde_json::from_value(spec.clone())
+        .map_err(|e| PyValueError::new_err(format!("invalid strategy spec: {e}")))?;
+    build_strategy(native)
+}
+
+/// Engine rules for an asset class name.
+fn parse_rules(asset_class: &str) -> PyResult<AssetRules> {
+    match asset_class {
+        "equity" => Ok(AssetRules::equity()),
+        "crypto" => Ok(AssetRules::crypto()),
+        other => Err(PyValueError::new_err(format!(
+            "unknown asset_class {other:?}: expected \"equity\" or \"crypto\""
+        ))),
+    }
+}
+
 /// Parse a fill_timing string into the Rust enum. Defaults to NextOpen.
 fn parse_fill_timing(s: &str) -> PyResult<FillTiming> {
     match s {
@@ -122,8 +151,9 @@ fn parse_fill_timing(s: &str) -> PyResult<FillTiming> {
 ///
 /// Returns a JSON string with `equity_curve`, `trades`, `metrics`, `benchmark`.
 #[pyfunction]
-#[pyo3(signature = (strategy_json, candles_json, initial_cash=10_000.0, commission=0.0, slippage_pct=0.0, fill_timing="next_open", uncertainty_json=None))]
+#[pyo3(signature = (strategy_json, candles_json, initial_cash=10_000.0, commission=0.0, slippage_pct=0.0, fill_timing="next_open", uncertainty_json=None, asset_class="equity"))]
 fn run(
+    py: Python<'_>,
     strategy_json: &str,
     candles_json: &str,
     initial_cash: f64,
@@ -131,14 +161,45 @@ fn run(
     slippage_pct: f64,
     fill_timing: &str,
     uncertainty_json: Option<&str>,
+    asset_class: &str,
 ) -> PyResult<String> {
-    let spec: StrategySpec = serde_json::from_str(strategy_json)
+    py.detach(|| run_impl(strategy_json, candles_json, initial_cash, commission, slippage_pct, fill_timing, uncertainty_json, asset_class))
+}
+
+fn run_impl(
+    strategy_json: &str,
+    candles_json: &str,
+    initial_cash: f64,
+    commission: f64,
+    slippage_pct: f64,
+    fill_timing: &str,
+    uncertainty_json: Option<&str>,
+    asset_class: &str,
+) -> PyResult<String> {
+    let spec: serde_json::Value = serde_json::from_str(strategy_json)
         .map_err(|e| PyValueError::new_err(format!("invalid strategy JSON: {e}")))?;
     let candles = parse_candles(candles_json)?;
     let timing = parse_fill_timing(fill_timing)?;
-    let strategy = build_strategy(spec)?;
+    let rules = parse_rules(asset_class)?;
     let bootstrap = parse_bootstrap(uncertainty_json)?;
-    dispatch(strategy, initial_cash, commission, slippage_pct, timing, &candles, &bootstrap)
+    let ctx = Ctx::keeping();
+    let strategy = build_any(&ctx, &spec)?;
+
+    let portfolio = Portfolio::new(initial_cash, "SYMBOL".to_string())
+        .with_costs(ExecutionCosts { commission_per_trade: commission, slippage_pct })
+        .with_rules(rules);
+    let mut engine = BacktestEngine::new(strategy, portfolio).with_fill_timing(timing);
+    engine.run(&candles);
+    ctx.check()?;
+    let mut result = engine.result();
+    result.metrics = result.metrics.clone().with_uncertainty(&result.equity_curve, &bootstrap);
+
+    // Python strategies can record series to overlay on the price chart.
+    let mut out = serde_json::to_value(&result).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    if let Some(plots) = ctx.plots(0)? {
+        out["plots"] = plots;
+    }
+    to_json(out)
 }
 
 /// Run a multi-asset portfolio backtest.
@@ -153,6 +214,18 @@ fn run(
 #[pyfunction]
 #[pyo3(signature = (portfolio_json, initial_cash=10_000.0, commission=0.0, slippage_pct=0.0, fill_timing="next_open", uncertainty_json=None))]
 fn run_portfolio(
+    py: Python<'_>,
+    portfolio_json: &str,
+    initial_cash: f64,
+    commission: f64,
+    slippage_pct: f64,
+    fill_timing: &str,
+    uncertainty_json: Option<&str>,
+) -> PyResult<String> {
+    py.detach(|| run_portfolio_impl(portfolio_json, initial_cash, commission, slippage_pct, fill_timing, uncertainty_json))
+}
+
+fn run_portfolio_impl(
     portfolio_json: &str,
     initial_cash: f64,
     commission: f64,
@@ -168,10 +241,16 @@ fn run_portfolio(
 
     let timing = parse_fill_timing(fill_timing)?;
     let mut assets: Vec<PortfolioAsset> = Vec::with_capacity(req.assets.len());
+    let ctx = Ctx::keeping();
+    // For each asset, the index of its Python strategy among those kept.
+    let mut kept_index: Vec<Option<usize>> = Vec::with_capacity(req.assets.len());
     for spec in req.assets {
         let weight = spec.weight.unwrap_or(1.0);
-        let strategy = build_strategy(spec.strategy)?;
-        assets.push(PortfolioAsset {
+        let before = ctx.kept_len();
+        let strategy = build_any(&ctx, &spec.strategy)?;
+        kept_index.push((ctx.kept_len() > before).then_some(before));
+        let rules = parse_rules(spec.asset_class.as_deref().unwrap_or("equity"))?;
+        assets.push(PortfolioAsset { rules,
             symbol: spec.symbol,
             weight,
             candles: spec.candles,
@@ -189,7 +268,14 @@ fn run_portfolio(
         req.weight_policy.unwrap_or_default(),
         &parse_bootstrap(uncertainty_json)?,
     );
-    to_json(result)
+    ctx.check()?;
+    let mut out = serde_json::to_value(&result).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    for (i, idx) in kept_index.into_iter().enumerate() {
+        if let Some(plots) = idx.map(|k| ctx.plots(k)).transpose()?.flatten() {
+            out["assets"][i]["plots"] = plots;
+        }
+    }
+    to_json(out)
 }
 
 /// Solve portfolio weights directly, without running a backtest.
@@ -202,7 +288,13 @@ fn run_portfolio(
 /// iterations, hit_iteration_limit}`.
 #[pyfunction]
 #[pyo3(signature = (returns_json, config_json))]
-fn optimize_weights(returns_json: &str, config_json: &str) -> PyResult<String> {
+fn optimize_weights(
+    py: Python<'_>,returns_json: &str, config_json: &str
+) -> PyResult<String> {
+    py.detach(|| optimize_weights_impl(returns_json, config_json))
+}
+
+fn optimize_weights_impl(returns_json: &str, config_json: &str) -> PyResult<String> {
     let returns: Vec<Vec<f64>> = serde_json::from_str(returns_json)
         .map_err(|e| PyValueError::new_err(format!("invalid returns JSON: {e}")))?;
     let config: OptimizerConfig = serde_json::from_str(config_json)
@@ -233,8 +325,9 @@ fn optimize_weights(returns_json: &str, config_json: &str) -> PyResult<String> {
 /// per grid cell would invite reading a selected maximum as if the selection were
 /// free, which is precisely what `selection` corrects.
 #[pyfunction]
-#[pyo3(signature = (strategy_grid_json, candles_json, initial_cash=10_000.0, commission=0.0, slippage_pct=0.0, fill_timing="next_open", deflation_json=None))]
+#[pyo3(signature = (strategy_grid_json, candles_json, initial_cash=10_000.0, commission=0.0, slippage_pct=0.0, fill_timing="next_open", deflation_json=None, asset_class="equity"))]
 fn run_sweep(
+    py: Python<'_>,
     strategy_grid_json: &str,
     candles_json: &str,
     initial_cash: f64,
@@ -242,6 +335,20 @@ fn run_sweep(
     slippage_pct: f64,
     fill_timing: &str,
     deflation_json: Option<&str>,
+    asset_class: &str,
+) -> PyResult<String> {
+    py.detach(|| run_sweep_impl(strategy_grid_json, candles_json, initial_cash, commission, slippage_pct, fill_timing, deflation_json, asset_class))
+}
+
+fn run_sweep_impl(
+    strategy_grid_json: &str,
+    candles_json: &str,
+    initial_cash: f64,
+    commission: f64,
+    slippage_pct: f64,
+    fill_timing: &str,
+    deflation_json: Option<&str>,
+    asset_class: &str,
 ) -> PyResult<String> {
     #[derive(Serialize)]
     struct SweepPoint {
@@ -257,7 +364,12 @@ fn run_sweep(
 
     let timing = parse_fill_timing(fill_timing)?;
     let candles = parse_candles(candles_json)?;
-    let deflation = parse_deflation(deflation_json)?;
+    let rules = parse_rules(asset_class)?;
+    let mut deflation = parse_deflation(deflation_json)?;
+    // The trials' Sharpes are annualized at the asset's rate; deflation has to
+    // undo exactly that.
+    deflation.periods_per_year = rules.periods_per_year;
+    let ctx = Ctx::new();
     let raw_specs: Vec<serde_json::Value> = serde_json::from_str(strategy_grid_json)
         .map_err(|e| PyValueError::new_err(format!("invalid strategy_grid JSON: {e}")))?;
 
@@ -269,17 +381,17 @@ fn run_sweep(
     // megabyte for a 100-cell grid on five years of daily data.
     let mut paths: Vec<Vec<f64>> = Vec::with_capacity(raw_specs.len());
     for raw in raw_specs {
-        let spec: StrategySpec = serde_json::from_value(raw.clone())
-            .map_err(|e| PyValueError::new_err(format!("invalid strategy spec: {e}")))?;
         let params: HashMap<String, serde_json::Value> = raw
             .as_object()
             .map(|obj| obj.iter().filter(|(k, _)| k.as_str() != "type").map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
-        let strategy = build_strategy(spec)?;
+        let strategy = build_any(&ctx, &raw)?;
         let portfolio = Portfolio::new(initial_cash, "SWEEP".to_string())
-            .with_costs(ExecutionCosts { commission_per_trade: commission, slippage_pct });
+            .with_costs(ExecutionCosts { commission_per_trade: commission, slippage_pct })
+            .with_rules(rules);
         let mut engine = BacktestEngine::new(strategy, portfolio).with_fill_timing(timing);
         engine.run(&candles);
+        ctx.check()?; // stop at the first cell whose Python strategy failed
         let result = engine.result();
         paths.push(
             result.equity_curve.windows(2)
@@ -316,8 +428,9 @@ fn run_sweep(
 ///
 /// Returns a JSON string `{ "folds": [...] }`.
 #[pyfunction]
-#[pyo3(signature = (strategy_grid_json, candles_json, n_windows=5, train_frac=0.7, metric="sharpe_ratio", initial_cash=10_000.0, commission=0.0, slippage_pct=0.0, fill_timing="next_open", uncertainty_json=None))]
+#[pyo3(signature = (strategy_grid_json, candles_json, n_windows=5, train_frac=0.7, metric="sharpe_ratio", initial_cash=10_000.0, commission=0.0, slippage_pct=0.0, fill_timing="next_open", uncertainty_json=None, asset_class="equity"))]
 fn run_walk_forward(
+    py: Python<'_>,
     strategy_grid_json: &str,
     candles_json: &str,
     n_windows: usize,
@@ -328,6 +441,23 @@ fn run_walk_forward(
     slippage_pct: f64,
     fill_timing: &str,
     uncertainty_json: Option<&str>,
+    asset_class: &str,
+) -> PyResult<String> {
+    py.detach(|| run_walk_forward_impl(strategy_grid_json, candles_json, n_windows, train_frac, metric, initial_cash, commission, slippage_pct, fill_timing, uncertainty_json, asset_class))
+}
+
+fn run_walk_forward_impl(
+    strategy_grid_json: &str,
+    candles_json: &str,
+    n_windows: usize,
+    train_frac: f64,
+    metric: &str,
+    initial_cash: f64,
+    commission: f64,
+    slippage_pct: f64,
+    fill_timing: &str,
+    uncertainty_json: Option<&str>,
+    asset_class: &str,
 ) -> PyResult<String> {
     use backtesting::walkforward;
     let candles = parse_candles(candles_json)?;
@@ -336,46 +466,80 @@ fn run_walk_forward(
     let timing = parse_fill_timing(fill_timing)?;
     let costs = ExecutionCosts { commission_per_trade: commission, slippage_pct };
     let bootstrap = parse_bootstrap(uncertainty_json)?;
-    let result = walkforward::run_walk_forward(&candles, &grid, n_windows, train_frac, metric, initial_cash, costs, timing, &bootstrap)
-        .map_err(|e| PyValueError::new_err(e))?;
+    let rules = parse_rules(asset_class)?;
+    let ctx = Ctx::new();
+    // The core builds a fresh strategy per (fold, candidate); this factory lets
+    // it build Python ones too, all sharing one error slot.
+    let factory = |v: &serde_json::Value| build_any(&ctx, v).map_err(|e| e.to_string());
+    let result = walkforward::run_walk_forward_with(
+        &candles, &grid, n_windows, train_frac, metric, initial_cash, costs, timing,
+        &bootstrap, &rules, &factory,
+    );
+    ctx.check()?;
+    let result = result.map_err(|e| PyValueError::new_err(e))?;
     to_json(result)
 }
 
 /// Return the signal produced by the strategy on the final bar of the candle series.
 ///
-/// `strategy_json` — same tagged format as `run` (e.g. `{"type":"rsi","period":14}`).
-/// `candles_json`  — JSON array of candle objects.
+/// `strategy_json` — same tagged format as `run` (e.g. `{"type":"rsi","period":14}`,
+/// or a `py:` Python strategy). `candles_json` — JSON array of candle objects.
 ///
-/// Returns `{"signal": "buy"|"sell"|"hold", "date": "YYYY-MM-DD", "close": <f64>, "bars": <usize>}`.
+/// Returns `{"signal", "target", "rebalance_band", "date", "close", "bars"}`:
+///
+/// * Built-ins report an *event* — `signal` is "buy" | "sell" | "hold" on the
+///   last bar, and `target` is null.
+/// * Target strategies report a *state* — `signal` is "target" and `target` is
+///   the most recent target they emitted (null if they never emitted one),
+///   since returning None ("keep") on the last bar doesn't mean "go flat".
 #[pyfunction]
-fn latest_signal(strategy_json: &str, candles_json: &str) -> PyResult<String> {
+fn latest_signal(py: Python<'_>, strategy_json: &str, candles_json: &str) -> PyResult<String> {
+    py.detach(|| latest_signal_impl(strategy_json, candles_json))
+}
+
+fn latest_signal_impl(strategy_json: &str, candles_json: &str) -> PyResult<String> {
     #[derive(Serialize)]
     struct LatestSignalResult {
         signal: String,
+        target: Option<f64>,
+        rebalance_band: f64,
         date: String,
         close: f64,
         bars: usize,
     }
 
-    let spec: StrategySpec = serde_json::from_str(strategy_json)
+    let spec: serde_json::Value = serde_json::from_str(strategy_json)
         .map_err(|e| PyValueError::new_err(format!("invalid strategy JSON: {e}")))?;
     let candles = parse_candles(candles_json)?;
     if candles.is_empty() {
         return Err(PyValueError::new_err("candles must not be empty"));
     }
-    let mut strategy = build_strategy(spec)?;
+    let ctx = Ctx::new();
+    let mut strategy = build_any(&ctx, &spec)?;
     let mut last_signal = Signal::Hold;
+    let mut last_target: Option<f64> = None;
     for candle in &candles {
         last_signal = strategy.on_bar(candle);
+        if let Signal::Target(t) = last_signal {
+            last_target = Some(t);
+        }
     }
+    ctx.check()?;
     let last = candles.last().unwrap();
-    let signal_str = match last_signal {
-        Signal::Buy  => "buy",
-        Signal::Sell => "sell",
-        Signal::Hold => "hold",
+    let signal_str = if is_python_spec(&spec) {
+        "target"
+    } else {
+        match last_signal {
+            Signal::Buy => "buy",
+            Signal::Sell => "sell",
+            Signal::Hold => "hold",
+            Signal::Target(_) => "target",
+        }
     };
     to_json(LatestSignalResult {
         signal: signal_str.to_string(),
+        target: last_target,
+        rebalance_band: strategy.rebalance_band(),
         date: last.date.to_string(),
         close: last.close,
         bars: candles.len(),
@@ -505,6 +669,8 @@ fn backtesting_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_sweep, m)?)?;
     m.add_function(wrap_pyfunction!(run_walk_forward, m)?)?;
     m.add_function(wrap_pyfunction!(latest_signal, m)?)?;
+    m.add_function(wrap_pyfunction!(pystrategy::set_strategy_resolver, m)?)?;
+    m.add("StrategyError", m.py().get_type::<pystrategy::StrategyError>())?;
     m.add_function(wrap_pyfunction!(run_ma, m)?)?;
     m.add_function(wrap_pyfunction!(run_rsi, m)?)?;
     m.add_function(wrap_pyfunction!(run_ma_csv, m)?)?;

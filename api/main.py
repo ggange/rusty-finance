@@ -1,12 +1,17 @@
 import itertools
 import json
+import traceback
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal, Optional, Union
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, PlainValidator, TypeAdapter, model_validator
+from starlette.concurrency import run_in_threadpool
 
 import api.db as db
+from api import assets as asset_registry
+from api import strategy_registry
 from api.datasets import load_dataset, list_datasets as _list_datasets_impl, candles_to_json
 
 try:
@@ -36,11 +41,30 @@ async def lifespan(application: FastAPI):
             "kill switch is ENGAGED — no orders will be submitted."
         )
 
+    # A real venue is built at boot, not on the first tick, so missing or
+    # non-paper credentials stop the server here, loudly.
+    from api.broker import broker_config, get_broker
+
+    if broker_config()["kind"] == "alpaca_paper":
+        venue = get_broker()
+        try:
+            account = await venue.client.account()
+            logging.getLogger("api.broker").info(
+                "Alpaca paper account: status=%s buying_power=%s options_level=%s",
+                account.get("status"), account.get("buying_power"),
+                account.get("options_trading_level"),
+            )
+        except Exception as e:  # the venue being down must not stop the API
+            logging.getLogger("api.broker").error("Alpaca account check failed: %s", e)
+
     sched.start_scheduler()
     try:
         yield
     finally:
         sched.shutdown_scheduler()
+        from api.broker import close_broker
+
+        await close_broker()
 
 
 app = FastAPI(
@@ -49,6 +73,22 @@ app = FastAPI(
     description="Backtesting engine powered by a native Rust core.",
     lifespan=lifespan,
 )
+
+
+if _ENGINE_AVAILABLE:
+
+    @app.exception_handler(bt.StrategyError)
+    async def _strategy_error(_: Request, exc: Exception) -> JSONResponse:
+        """A user strategy raised: hand back its own traceback.
+
+        The engine chains the original exception as `__cause__`, so the
+        traceback points at the line in the user's file, not at the bridge.
+        """
+        cause = exc.__cause__ or exc
+        return JSONResponse(status_code=422, content={"detail": {
+            "message": str(exc),
+            "traceback": "".join(traceback.format_exception(cause)),
+        }})
 
 
 # ─── Candle ───────────────────────────────────────────────────────────────────
@@ -130,6 +170,46 @@ StrategyParams = Annotated[
 ]
 
 
+class PythonStrategySpec(BaseModel):
+    """A strategy from the strategies folder: `type` is its "py:" key, every
+    other field one of its declared params. Validated by the strategy's own
+    `Param` declarations, read fresh from its file."""
+
+    model_config = ConfigDict(extra="allow")
+    type: str = Field(pattern=r"^py:")
+
+    @model_validator(mode="after")
+    def _validate_params(self) -> "PythonStrategySpec":
+        coerced = strategy_registry.validate_params(self.type, dict(self.model_extra or {}))
+        # Keep the coerced values with defaults filled in, so what's saved and
+        # sent to the engine is exactly what ran.
+        self.__pydantic_extra__ = coerced
+        return self
+
+
+_BUILTIN_STRATEGY = TypeAdapter(StrategyParams)
+
+
+def _parse_strategy(value):
+    if isinstance(value, BaseModel):
+        return value
+    if isinstance(value, dict) and strategy_registry.is_python_key(value.get("type")):
+        return PythonStrategySpec.model_validate(value)
+    return _BUILTIN_STRATEGY.validate_python(value)
+
+
+# A built-in (discriminated on `type`) or a Python plugin strategy ("py:...").
+AnyStrategy = Annotated[
+    Union[StrategyParams, PythonStrategySpec],
+    PlainValidator(_parse_strategy, json_schema_input_type=Union[StrategyParams, PythonStrategySpec]),
+    # Serialized as whichever model it validated to; the default union
+    # serializer would try the built-in models against a Python spec first.
+    PlainSerializer(lambda v: v.model_dump(mode="json") if isinstance(v, BaseModel) else v),
+]
+
+AssetClass = Literal["equity", "crypto"]
+
+
 # ─── Uncertainty ──────────────────────────────────────────────────────────────
 
 class BootstrapConfigIn(BaseModel):
@@ -200,8 +280,12 @@ class DeflationConfigIn(BaseModel):
 # ─── Backtest request ─────────────────────────────────────────────────────────
 
 class BacktestRequest(BaseModel):
-    strategy: StrategyParams
+    strategy: AnyStrategy
     candles: list[CandleIn] = Field(min_length=1)
+    asset_class: AssetClass = Field(
+        default="equity",
+        description="Engine rules for the candles: whole shares and 252 bars/yr, or fractional, long-only and 365.",
+    )
     initial_cash: float = Field(default=10_000.0, gt=0)
     commission: float = Field(default=0.0, ge=0)
     slippage_pct: float = Field(default=0.0, ge=0, lt=1)
@@ -239,7 +323,11 @@ class AssetIn(BaseModel):
     symbol: str = Field(min_length=1)
     weight: Optional[float] = Field(default=None, gt=0)
     source: AssetSource
-    strategy: StrategyParams
+    strategy: AnyStrategy
+    asset_class: Optional[AssetClass] = Field(
+        default=None,
+        description="Defaults to the dataset's registered class, or equity for inline candles.",
+    )
 
 
 class RebalanceFrequencyMonthly(BaseModel):
@@ -344,64 +432,6 @@ class PortfolioRequest(BaseModel):
 
 # ─── Strategy registry metadata (consumed by the UI) ─────────────────────────
 
-_REGISTRY = [
-    {
-        "type": "ma_ema",
-        "name": "EMA Crossover",
-        "description": "Buy when short EMA crosses above long EMA; sell on cross below.",
-        "params": [
-            {"name": "short_window", "type": "integer", "default": 5,  "min": 1, "description": "Short EMA period (bars)"},
-            {"name": "long_window",  "type": "integer", "default": 20, "min": 2, "description": "Long EMA period (bars)"},
-        ],
-    },
-    {
-        "type": "ma_sma",
-        "name": "SMA Crossover",
-        "description": "Buy when short SMA crosses above long SMA; sell on cross below.",
-        "params": [
-            {"name": "short_window", "type": "integer", "default": 5,  "min": 1},
-            {"name": "long_window",  "type": "integer", "default": 20, "min": 2},
-        ],
-    },
-    {
-        "type": "ma_wma",
-        "name": "WMA Crossover",
-        "description": "Buy when short WMA crosses above long WMA; sell on cross below.",
-        "params": [
-            {"name": "short_window", "type": "integer", "default": 5,  "min": 1},
-            {"name": "long_window",  "type": "integer", "default": 20, "min": 2},
-        ],
-    },
-    {
-        "type": "rsi",
-        "name": "RSI",
-        "description": "Buy when RSI < 30 (oversold); sell when RSI > 70 (overbought).",
-        "params": [
-            {"name": "period", "type": "integer", "default": 14, "min": 2, "description": "Look-back period (bars)"},
-        ],
-    },
-    {
-        "type": "macd",
-        "name": "MACD",
-        "description": "Buy when MACD line crosses above signal line; sell on cross below.",
-        "params": [
-            {"name": "fast_period",   "type": "integer", "default": 12, "min": 2, "description": "Fast EMA period (bars)"},
-            {"name": "slow_period",   "type": "integer", "default": 26, "min": 3, "description": "Slow EMA period (bars)"},
-            {"name": "signal_period", "type": "integer", "default": 9,  "min": 2, "description": "Signal line period (bars)"},
-        ],
-    },
-    {
-        "type": "bollinger_bands",
-        "name": "Bollinger Bands",
-        "description": "Buy when price closes below lower band; sell when it closes above upper band.",
-        "params": [
-            {"name": "period",       "type": "integer", "default": 20,  "min": 2,   "description": "Lookback period (bars)"},
-            {"name": "std_dev_mult", "type": "number",  "default": 2.0, "min": 0.5, "step": 0.5, "description": "Band width (σ)"},
-        ],
-    },
-]
-
-
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 def _require_engine() -> None:
@@ -416,7 +446,7 @@ def _candles_json(candles: list[CandleIn]) -> str:
     return candles_to_json([c.model_dump() for c in candles])
 
 
-def _strategy_json(strategy: StrategyParams) -> str:
+def _strategy_json(strategy: BaseModel) -> str:
     return strategy.model_dump_json()
 
 
@@ -429,6 +459,30 @@ def _list_datasets() -> list[dict]:
 
 def _load_dataset(name: str) -> list[dict]:
     return load_dataset(name)
+
+
+def _asset_class_of(asset: AssetIn) -> str:
+    if asset.asset_class:
+        return asset.asset_class
+    if isinstance(asset.source, DatasetSource):
+        return asset_registry.asset_for(asset.source.name).asset_class
+    return "equity"
+
+
+def _check_asset_class(strategy_type: str, asset_class: str) -> None:
+    """422 when a Python strategy declares it doesn't run on this asset class."""
+    if not strategy_registry.is_python_key(strategy_type):
+        return
+    try:
+        strategy_registry.get_registry().refresh()
+        allowed = strategy_registry.strategy_class(strategy_type).asset_classes
+    except (strategy_registry.UnknownStrategy, strategy_registry.BrokenStrategy) as e:
+        raise HTTPException(status_code=422, detail=str(e).strip("'\"")) from None
+    if asset_class not in allowed:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{strategy_type} runs on {sorted(allowed)}, not {asset_class}",
+        )
 
 
 def _resolve_asset_candles(asset: AssetIn) -> list[dict]:
@@ -454,10 +508,13 @@ def _portfolio_json(req: PortfolioRequest) -> str:
     """Assemble the JSON the Rust engine expects: top-level envelope with assets + optional rebalance."""
     assets = []
     for a in req.assets:
+        asset_class = _asset_class_of(a)
+        _check_asset_class(a.strategy.type, asset_class)
         entry = {
             "symbol": a.symbol,
             "strategy": json.loads(a.strategy.model_dump_json()),
             "candles": _resolve_asset_candles(a),
+            "asset_class": asset_class,
         }
         if a.weight is not None:
             entry["weight"] = a.weight
@@ -478,12 +535,15 @@ def health():
 
 
 @app.get("/strategies")
-def list_strategies():
-    """Return the registry of available strategies and their parameter schemas.
+def list_strategies(reload: bool = False):
+    """Every strategy and its parameter schema: the Rust built-ins, then the
+    Python strategies in the strategies folder.
 
-    The UI uses this to dynamically render strategy-picker forms.
+    The UI renders the strategy picker and forms from this. Python files are
+    re-read when they change; `reload=1` re-imports all of them. A file that
+    fails to load is listed with its traceback in `error`.
     """
-    return {"strategies": _REGISTRY}
+    return {"strategies": strategy_registry.list_strategies(reload=reload)}
 
 
 @app.post("/backtest")
@@ -494,7 +554,9 @@ async def backtest(req: BacktestRequest):
     in `strategy` are its parameters.
     """
     _require_engine()
-    raw = bt.run(
+    _check_asset_class(req.strategy.type, req.asset_class)
+    raw = await run_in_threadpool(
+        bt.run,
         _strategy_json(req.strategy),
         _candles_json(req.candles),
         req.initial_cash,
@@ -502,6 +564,7 @@ async def backtest(req: BacktestRequest):
         req.slippage_pct,
         req.fill_timing,
         req.uncertainty.model_dump_json(),
+        req.asset_class,
     )
     result = json.loads(raw)
     run_id = await db.save_run("backtest", req.model_dump(mode="json"), result)
@@ -538,7 +601,8 @@ async def portfolio(req: PortfolioRequest):
     weighted buy-and-hold benchmark, and a per-asset breakdown.
     """
     _require_engine()
-    raw = bt.run_portfolio(
+    raw = await run_in_threadpool(
+        bt.run_portfolio,
         _portfolio_json(req),
         req.initial_cash,
         req.commission,
@@ -655,7 +719,10 @@ class ParamRange(BaseModel):
 class SweepRequest(BaseModel):
     dataset: str
     strategy_type: str
-    param_ranges: dict[str, ParamRange] = Field(min_length=1)
+    param_ranges: dict[str, ParamRange] = Field(
+        default_factory=dict,
+        description="Ranges to sweep; parameters left out keep their defaults.",
+    )
     initial_cash: float = Field(default=10_000.0, gt=0)
     commission: float = Field(default=0.0, ge=0)
     slippage_pct: float = Field(default=0.0, ge=0, lt=1)
@@ -694,18 +761,17 @@ def _expand_param_grid(strategy_type: str, param_ranges: dict[str, "ParamRange"]
         coerced = {k: (int(v) if isinstance(v, float) and v == int(v) else v) for k, v in params.items()}
         spec = {"type": strategy_type, **coerced}
         try:
-            # Validate via Pydantic — skip combos that violate strategy constraints.
-            _validate_strategy_spec(spec)
-            valid.append(spec)
+            # Skip combos that violate the strategy's constraints. Python
+            # strategies come back with their defaults filled in.
+            valid.append(_validate_strategy_spec(spec))
         except Exception:
             continue
     return valid
 
 
-def _validate_strategy_spec(spec: dict) -> None:
-    """Raise if the strategy spec violates constraints (e.g. short_window >= long_window)."""
-    from pydantic import TypeAdapter
-    TypeAdapter(StrategyParams).validate_python(spec)
+def _validate_strategy_spec(spec: dict) -> dict:
+    """The spec as it will run, or raise if it violates the strategy's constraints."""
+    return json.loads(_parse_strategy(spec).model_dump_json())
 
 
 @app.post("/sweep")
@@ -723,6 +789,8 @@ async def sweep(req: SweepRequest):
     reported as absent, never as a failed sweep.
     """
     _require_engine()
+    asset_class = asset_registry.asset_for(req.dataset).asset_class
+    _check_asset_class(req.strategy_type, asset_class)
     candles = _load_dataset(req.dataset)
     grid = _expand_param_grid(req.strategy_type, req.param_ranges)
     if not grid:
@@ -743,7 +811,8 @@ async def sweep(req: SweepRequest):
             ),
         )
 
-    raw = bt.run_sweep(
+    raw = await run_in_threadpool(
+        bt.run_sweep,
         json.dumps(grid),
         json.dumps(candles),
         req.initial_cash,
@@ -751,6 +820,7 @@ async def sweep(req: SweepRequest):
         req.slippage_pct,
         req.fill_timing,
         req.deflation.model_dump_json(),
+        asset_class,
     )
     return json.loads(raw)
 
@@ -760,7 +830,10 @@ async def sweep(req: SweepRequest):
 class WalkForwardRequest(BaseModel):
     dataset: str
     strategy_type: str
-    param_ranges: dict[str, ParamRange] = Field(min_length=1)
+    param_ranges: dict[str, ParamRange] = Field(
+        default_factory=dict,
+        description="Ranges to sweep; parameters left out keep their defaults.",
+    )
     n_windows: int = Field(default=5, ge=2, description="Number of rolling folds (>= 2)")
     train_frac: float = Field(default=0.7, gt=0.0, lt=1.0, description="Fraction of each fold used for training")
     metric: str = Field(default="sharpe_ratio", description="Metric to optimise on the train slice")
@@ -786,12 +859,15 @@ async def walkforward(req: WalkForwardRequest):
     evaluated on the held-out test slice. Returns one result per fold.
     """
     _require_engine()
+    asset_class = asset_registry.asset_for(req.dataset).asset_class
+    _check_asset_class(req.strategy_type, asset_class)
     candles = _load_dataset(req.dataset)
     grid = _expand_param_grid(req.strategy_type, req.param_ranges)
     if not grid:
         raise HTTPException(status_code=422, detail="No valid parameter combinations in the given ranges")
 
-    raw = bt.run_walk_forward(
+    raw = await run_in_threadpool(
+        bt.run_walk_forward,
         json.dumps(grid),
         json.dumps(candles),
         req.n_windows,
@@ -802,6 +878,7 @@ async def walkforward(req: WalkForwardRequest):
         req.slippage_pct,
         req.fill_timing,
         req.uncertainty.model_dump_json(),
+        asset_class,
     )
     return json.loads(raw)
 
@@ -823,10 +900,53 @@ async def get_run(run_id: int):
 
 # ─── Trading (dry-run loop) ───────────────────────────────────────────────────
 
+class OptionsLegIn(BaseModel):
+    """Trade this item's signal through long calls/puts instead of shares.
+
+    Paper only (needs RUSTY_FINANCE_BROKER=alpaca_paper), long premium only,
+    and not backtested: results shown for the item are the underlying's.
+    """
+
+    dte_min: int = Field(default=20, ge=1, description="Earliest expiry to open, in days")
+    dte_max: int = Field(default=45, ge=1, description="Latest expiry to open, in days")
+    moneyness_pct: float = Field(
+        default=0.0, ge=0, lt=0.5,
+        description="How far out of the money: strike ≈ underlying × (1 ± this)",
+    )
+    roll_dte: int = Field(default=7, ge=0, description="Close and replace below this many days left")
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "OptionsLegIn":
+        from api.options import OptionsLeg
+
+        OptionsLeg.from_dict(self.model_dump())  # one set of rules, in api.options
+        return self
+
+
 class TradePlanItem(BaseModel):
     dataset: str
-    strategy: StrategyParams
+    strategy: AnyStrategy
     cash_allocation: float = Field(gt=0, description="Cash to allocate to this position")
+    allow_short: bool = Field(
+        default=False,
+        description=(
+            "Consent to short this item when its strategy targets below zero. Off, a "
+            "short target goes flat. Never applies to crypto, which can't be shorted."
+        ),
+    )
+    rebalance_band: Optional[float] = Field(
+        default=None,
+        ge=0,
+        lt=1,
+        description=(
+            "Skip target rebalances worth at most this fraction of the allocation. "
+            "Defaults to the strategy's own band, or 5% if it declares none."
+        ),
+    )
+    options: Optional[OptionsLegIn] = Field(
+        default=None,
+        description="Express the signal through long options (paper only, equities only).",
+    )
 
 
 class TradeTickRequest(BaseModel):
@@ -850,6 +970,9 @@ def _plan_items_to_dicts(items: list[TradePlanItem]) -> list[dict]:
             "dataset": item.dataset,
             "strategy": json.loads(item.strategy.model_dump_json()),
             "cash_allocation": item.cash_allocation,
+            "allow_short": item.allow_short,
+            "rebalance_band": item.rebalance_band,
+            "options": item.options.model_dump() if item.options else None,
         }
         for item in items
     ]
@@ -868,7 +991,7 @@ async def trade_tick(req: TradeTickRequest):
     With `items` omitted, the stored plan for `plan_id` is used — the same path
     the scheduler takes.
     """
-    from api.broker import make_broker
+    from api.broker import get_broker
     from api import trading
 
     _require_engine()
@@ -884,7 +1007,7 @@ async def trade_tick(req: TradeTickRequest):
             )
         items = stored["items"]
 
-    return await trading.run_tick(req.plan_id, trading.resolve_items(items), make_broker())
+    return await trading.run_tick(req.plan_id, trading.resolve_items(items), get_broker())
 
 
 # ─── Trading plans (what the scheduler runs) ──────────────────────────────────
@@ -899,6 +1022,10 @@ async def create_trade_plan(req: TradePlanRequest):
     """
     for item in req.items:
         _load_dataset(item.dataset)
+        if item.options and asset_registry.asset_for(item.dataset).asset_class != "equity":
+            raise HTTPException(
+                status_code=422, detail=f"{item.dataset}: options legs are for equities only"
+            )
     return await db.upsert_plan(req.plan_id, _plan_items_to_dicts(req.items), req.enabled)
 
 
@@ -986,8 +1113,19 @@ async def set_trade_killswitch(req: KillSwitchRequest):
     While engaged, no order of any side reaches the broker — including exits.
     The state is stored in SQLite, so it survives an API restart: a halted
     system stays halted until a human explicitly releases it.
+
+    Engaging it also cancels every order the venue is still working. Refusing
+    new submissions alone is not a halt: a market order queued after the close
+    would otherwise still fill at the next open. The switch is stored *first*,
+    so a cancel call that fails still leaves the system halted.
     """
-    return await db.set_kill_switch(req.engaged, req.reason)
+    from api.broker import get_broker
+
+    state = await db.set_kill_switch(req.engaged, req.reason)
+    canceled: list[str] = []
+    if req.engaged:
+        canceled = await get_broker().cancel_open_orders()
+    return {**state, "canceled_orders": canceled}
 
 
 # ─── Scheduler ────────────────────────────────────────────────────────────────
@@ -1036,10 +1174,18 @@ async def trade_orders(plan_id: str | None = None, open_only: bool = False, limi
 @app.get("/trade/broker")
 async def trade_broker():
     """Which broker the loop is configured to use, and how it's tuned."""
-    from api.broker import broker_config, make_broker
+    from api.broker import broker_config, get_broker
 
-    broker = make_broker()
-    return {**broker_config(), "name": broker.name, "is_live": broker.is_live}
+    broker = get_broker()
+    return {
+        **broker_config(),
+        "name": broker.name,
+        "is_live": broker.is_live,
+        # Whether fills are computed by us. The soak's close-based slippage is
+        # circular when this is true, whatever `is_live` says.
+        "simulated": broker.simulated,
+        "requires_limits": broker.requires_limits,
+    }
 
 
 @app.get("/trade/soak")
@@ -1065,11 +1211,14 @@ async def trade_reconcile(plan_id: str = "default"):
     Drift means our record of reality is wrong, so every decision made from it
     is suspect. Also run automatically on every tick.
 
-    Note: DryRunBroker holds its position map in process memory, so with that
-    broker a fresh process reports an empty venue and drift is expected. Use
+    The comparison is account-wide: the venue's book against the ledger summed
+    over every plan. `plan_id` is echoed for context.
+
+    Note: DryRunBroker holds its position map in process memory, so after a
+    restart it reports an empty venue and drift is expected. Use
     RUSTY_FINANCE_BROKER=paper_sim for a venue whose books survive restart.
     """
-    from api.broker import make_broker
+    from api.broker import get_broker
     from api import trading
 
-    return await trading.reconcile(plan_id, make_broker())
+    return await trading.reconcile(plan_id, get_broker())

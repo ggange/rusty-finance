@@ -62,7 +62,9 @@ def test_health_engine_field_present():
 def test_strategies_lists_all_types():
     resp = client.get("/strategies")
     assert resp.status_code == 200
-    types = {s["type"] for s in resp.json()["strategies"]}
+    # Python strategies from the strategies folder are listed too; the Rust
+    # built-ins are the ones marked as such.
+    types = {s["type"] for s in resp.json()["strategies"] if s["source"] == "builtin"}
     assert types == {"ma_ema", "ma_sma", "ma_wma", "rsi", "macd", "bollinger_bands"}
 
 

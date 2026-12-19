@@ -26,7 +26,7 @@ fn main() {
     let load = || -> Vec<PortfolioAsset> {
         symbols
             .iter()
-            .map(|s| PortfolioAsset {
+            .map(|s| PortfolioAsset { rules: Default::default(),
                 symbol: s.to_string(),
                 weight: 1.0,
                 candles: CSVDataSource { file_path: format!("data/datasets/{s}.csv") }
