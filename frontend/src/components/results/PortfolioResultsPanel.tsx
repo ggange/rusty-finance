@@ -55,7 +55,7 @@ export function PortfolioResultsPanel({
   if (status === "error") {
     return (
       <Panel title="Error">
-        <p className="rounded-md bg-rose-950/60 px-3 py-2 text-sm text-rose-300">
+        <p className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md bg-rose-950/60 px-3 py-2 text-sm text-rose-300">
           {error}
         </p>
       </Panel>

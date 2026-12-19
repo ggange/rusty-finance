@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { ParamRangeGrid } from "../config/ParamRangeGrid";
+import { seedRanges, sweepableParams } from "../../lib/paramRanges";
 import { Button } from "../ui/Button";
 import { Field } from "../ui/Field";
 import { Input } from "../ui/Input";
@@ -49,15 +50,7 @@ export function WalkForwardForm({
   // Re-seed param ranges when strategy changes.
   useEffect(() => {
     if (!selectedStrategy) return;
-    const ranges: Record<string, ParamRange> = {};
-    for (const p of selectedStrategy.params) {
-      if (p.type === "integer") {
-        ranges[p.name] = { min: p.default, max: p.default * 3, step: p.default };
-      } else {
-        ranges[p.name] = { min: p.default, max: p.default * 2, step: p.step ?? 0.5 };
-      }
-    }
-    setParamRanges(ranges);
+    setParamRanges(seedRanges(selectedStrategy.params));
   }, [strategyType]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function setRange(name: string, field: keyof ParamRange, value: number) {
@@ -175,7 +168,7 @@ export function WalkForwardForm({
             Define ranges for the parameter grid. Best combo per fold is chosen by the selected metric.
           </p>
           <ParamRangeGrid
-            params={selectedStrategy.params}
+            params={sweepableParams(selectedStrategy.params)}
             ranges={paramRanges}
             onChange={setRange}
             idPrefix="wf-"

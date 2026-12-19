@@ -26,6 +26,21 @@ describe("apiClient error decoding", () => {
     await expect(api.portfolio({} as never)).rejects.toThrow("backtesting_py not installed");
   });
 
+  it("shows a strategy's own error with its traceback", async () => {
+    mockFetch({
+      "/portfolio": errorResponse(422, {
+        detail: {
+          message: "division by zero",
+          traceback: 'File "strategies/buggy.py", line 6, in next\n    return 1 / 0\nZeroDivisionError: division by zero',
+        },
+      }),
+    });
+
+    const err = (await api.portfolio({} as never).catch((e: Error) => e)) as Error;
+    expect(err.message).toMatch(/^division by zero\n/);
+    expect(err.message).toContain("strategies/buggy.py\", line 6");
+  });
+
   it("falls back to the status code when the body is not JSON", async () => {
     mockFetch({ "/health": new Response("<html>502</html>", { status: 502 }) });
 

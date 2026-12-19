@@ -24,6 +24,10 @@ const strategies: StrategyMeta[] = [
     name: "RSI",
     description: "Mean reversion",
     params: [{ name: "period", type: "integer", default: 14, min: 2 }],
+    source: "builtin",
+    asset_classes: ["crypto", "equity"],
+    allow_short: false,
+    error: null,
   },
 ];
 

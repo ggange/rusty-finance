@@ -2,6 +2,8 @@ import { MetricCards } from "./MetricCards";
 import { EquityChart } from "./EquityChart";
 import { DrawdownChart } from "./DrawdownChart";
 import { PriceChart } from "./PriceChart";
+import { ExposureChart } from "./ExposureChart";
+import { PlotLegend } from "./PlotLegend";
 import { TradeLogTable } from "./TradeLogTable";
 import { formatCurrency, formatPct, signClass } from "../../lib/format";
 import type { AssetResult, Candle } from "../../types/api";
@@ -63,12 +65,21 @@ export function AssetBreakdown({
             </p>
             <DrawdownChart equityCurve={asset.equity_curve} />
           </div>
+          {asset.exposure?.length > 0 && (
+            <div>
+              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Position (fraction of equity)
+              </p>
+              <ExposureChart exposure={asset.exposure} />
+            </div>
+          )}
           {candles.length > 0 && (
             <div>
               <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
                 Price &amp; trades
               </p>
-              <PriceChart candles={candles} trades={asset.trades} />
+              <PriceChart candles={candles} trades={asset.trades} plots={asset.plots} />
+              <PlotLegend names={Object.keys(asset.plots ?? {})} />
             </div>
           )}
           <div>

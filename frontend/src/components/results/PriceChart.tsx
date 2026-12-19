@@ -7,14 +7,18 @@ import {
   type SeriesMarker,
   type Time,
 } from "lightweight-charts";
-import type { Candle, Trade } from "../../types/api";
+import type { Candle, PlotPoint, Trade } from "../../types/api";
+import { formatQty } from "../../lib/format";
+import { plotColor } from "./PlotLegend";
 
 interface PriceChartProps {
   candles: Candle[];
   trades: Trade[];
+  /** A Python strategy's plotted series, drawn over the candles. */
+  plots?: Record<string, PlotPoint[]>;
 }
 
-export function PriceChart({ candles, trades }: PriceChartProps) {
+export function PriceChart({ candles, trades, plots }: PriceChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -67,9 +71,22 @@ export function PriceChart({ candles, trades }: PriceChartProps) {
         position: t.action === "Buy" ? "belowBar" : "aboveBar",
         color: t.action === "Buy" ? "#10b981" : "#ef4444",
         shape: t.action === "Buy" ? "arrowUp" : "arrowDown",
-        text: `${t.action} ${t.shares}@${t.price.toFixed(2)}`,
+        text: `${t.action} ${formatQty(t.qty, 8)}@${t.price.toFixed(2)}`,
       }));
     series.setMarkers(markers);
+
+    // Overlays share the candles' price scale: strategies plot levels such as
+    // moving averages and channel bounds, which only mean something there.
+    Object.entries(plots ?? {}).forEach(([name, points], i) => {
+      const line = chart.addLineSeries({
+        color: plotColor(i),
+        lineWidth: 1,
+        title: name,
+        priceLineVisible: false,
+        lastValueVisible: false,
+      });
+      line.setData(points.map((p) => ({ time: p.date as Time, value: p.value })));
+    });
 
     chart.timeScale().fitContent();
 
@@ -83,7 +100,7 @@ export function PriceChart({ candles, trades }: PriceChartProps) {
       ro.disconnect();
       chart.remove();
     };
-  }, [candles, trades]);
+  }, [candles, trades, plots]);
 
   return <div ref={containerRef} className="w-full" />;
 }

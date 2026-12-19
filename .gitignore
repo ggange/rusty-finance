@@ -19,6 +19,11 @@ data/*.csv
 # SQLite run/ledger databases are local state, not source
 *.db
 
+# Secrets — broker credentials live in .env, never in git
+.env
+.env.*
+!.env.example
+
 # IDE / OS
 .DS_Store
 .idea/

@@ -1,6 +1,6 @@
 use serde::Serialize;
-use crate::bootstrap::{bootstrap_curve, BootstrapConfig, MetricUncertainty};
-use crate::portfolio::{EquityPoint, TradeRecord};
+use crate::bootstrap::{bootstrap_curve_with, BootstrapConfig, MetricUncertainty};
+use crate::portfolio::{AssetRules, EquityPoint, LotRule, TradeRecord};
 use crate::stats::TRADING_DAYS;
 
 /// Buy-and-hold benchmark: total return and CAGR for holding `initial_cash`
@@ -12,18 +12,32 @@ pub struct Benchmark {
 }
 
 impl Benchmark {
+    /// Equity buy-and-hold: whole shares, 252 bars/year.
     pub fn compute(initial_cash: f64, first_price: f64, last_price: f64, n_bars: usize) -> Self {
+        Self::compute_for(initial_cash, first_price, last_price, n_bars, &AssetRules::equity())
+    }
+
+    /// Buy-and-hold under an asset class's rules: the lot rule decides how much
+    /// can be bought (a whole-share rule buys no bitcoin with $10k), and
+    /// `periods_per_year` annualizes.
+    pub fn compute_for(
+        initial_cash: f64, first_price: f64, last_price: f64, n_bars: usize, rules: &AssetRules,
+    ) -> Self {
         if first_price <= 0.0 || n_bars < 2 {
             return Self { total_return: 0.0, cagr: 0.0 };
         }
-        let shares = (initial_cash / first_price) as u32;
-        let cash_rem = initial_cash - shares as f64 * first_price;
-        let end_nav = shares as f64 * last_price + cash_rem;
+        let shares = match rules.lot {
+            // Kept as the original cast so equity results stay bit-identical.
+            LotRule::Whole => ((initial_cash / first_price) as u32) as f64,
+            lot => lot.round(initial_cash / first_price),
+        };
+        let cash_rem = initial_cash - shares * first_price;
+        let end_nav = shares * last_price + cash_rem;
         let total_return = end_nav / initial_cash - 1.0;
         // `n_bars` observations span `n_bars - 1` return periods. Must match
         // `Metrics::compute`, since the two CAGRs are displayed side by side as
         // strategy vs buy-and-hold.
-        let cagr = (end_nav / initial_cash).powf(TRADING_DAYS / (n_bars - 1) as f64) - 1.0;
+        let cagr = (end_nav / initial_cash).powf(rules.periods_per_year / (n_bars - 1) as f64) - 1.0;
         Self { total_return, cagr }
     }
 }
@@ -67,15 +81,26 @@ pub struct Metrics {
     /// byte-identical to those produced before this field existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uncertainty: Option<MetricUncertainty>,
+    /// Bars per year these were annualized at, so `with_uncertainty` bounds
+    /// the same quantity. Not serialized: it is an input, not a result.
+    #[serde(skip)]
+    pub periods_per_year: f64,
 }
 
 impl Metrics {
-    /// Compute all metrics. Returns zeroed struct if the curve has fewer than 2 points.
+    /// Compute all metrics at 252 bars/year (daily equity bars).
     pub fn compute(curve: &[EquityPoint], trades: &[TradeRecord]) -> Self {
+        Self::compute_with(curve, trades, TRADING_DAYS)
+    }
+
+    /// Compute all metrics, annualizing at `periods_per_year` (365 for crypto).
+    /// Returns a zeroed struct if the curve has fewer than 2 points.
+    pub fn compute_with(curve: &[EquityPoint], trades: &[TradeRecord], periods_per_year: f64) -> Self {
         let zero = Self {
             total_return: 0.0, cagr: 0.0, annualized_volatility: 0.0,
             max_drawdown: 0.0, sharpe_ratio: 0.0, sortino_ratio: 0.0,
             win_rate: None, trade_count: trades.len(), uncertainty: None,
+            periods_per_year,
         };
         if curve.len() < 2 { return zero; }
 
@@ -87,7 +112,7 @@ impl Metrics {
         // difference is negligible over years and material over a walk-forward
         // fold, where `Metrics::cagr` can also be the ranking metric.
         let periods = (n - 1) as f64;
-        let cagr = (last_nav / first_nav).powf(TRADING_DAYS / periods) - 1.0;
+        let cagr = (last_nav / first_nav).powf(periods_per_year / periods) - 1.0;
 
         // Max drawdown
         let mut peak = first_nav;
@@ -107,15 +132,15 @@ impl Metrics {
         let variance = returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / nr;
         let std_dev = variance.sqrt();
 
-        let annualized_volatility = std_dev * TRADING_DAYS.sqrt();
-        let sharpe_ratio = if std_dev == 0.0 { 0.0 } else { mean / std_dev * TRADING_DAYS.sqrt() };
+        let annualized_volatility = std_dev * periods_per_year.sqrt();
+        let sharpe_ratio = if std_dev == 0.0 { 0.0 } else { mean / std_dev * periods_per_year.sqrt() };
 
         // Sortino: downside deviation (returns below 0)
         let downside_var = returns.iter()
             .map(|&r| if r < 0.0 { r * r } else { 0.0 })
             .sum::<f64>() / nr;
         let downside_dev = downside_var.sqrt();
-        let sortino_ratio = if downside_dev == 0.0 { 0.0 } else { mean / downside_dev * TRADING_DAYS.sqrt() };
+        let sortino_ratio = if downside_dev == 0.0 { 0.0 } else { mean / downside_dev * periods_per_year.sqrt() };
 
         // Win rate: profitable sell trades / total sell trades
         let sells: Vec<_> = trades.iter().filter_map(|t| t.pnl).collect();
@@ -132,6 +157,7 @@ impl Metrics {
             // Populated only by `with_uncertainty`, never here: `compute` runs
             // once per sweep grid cell and must stay cheap.
             uncertainty: None,
+            periods_per_year,
         }
     }
 
@@ -145,7 +171,7 @@ impl Metrics {
         if !cfg.enabled {
             return self;
         }
-        self.uncertainty = bootstrap_curve(curve, cfg).ok();
+        self.uncertainty = bootstrap_curve_with(curve, cfg, self.periods_per_year).ok();
         self
     }
 }
@@ -201,8 +227,8 @@ mod tests {
         use crate::portfolio::TradeRecord;
         let curve = vec![ep(1, 10000.0), ep(2, 11000.0), ep(3, 10000.0)];
         let trades = vec![
-            TradeRecord { date: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(), action: Signal::Sell, shares: 10, price: 110.0, commission: 0.0, cash_after: 1100.0, pnl: Some(100.0) },
-            TradeRecord { date: NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(), action: Signal::Sell, shares: 10, price: 90.0, commission: 0.0, cash_after: 900.0, pnl: Some(-100.0) },
+            TradeRecord { date: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(), action: Signal::Sell, qty: 10.0, price: 110.0, commission: 0.0, cash_after: 1100.0, pnl: Some(100.0) },
+            TradeRecord { date: NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(), action: Signal::Sell, qty: 10.0, price: 90.0, commission: 0.0, cash_after: 900.0, pnl: Some(-100.0) },
         ];
         let m = Metrics::compute(&curve, &trades);
         assert!((m.win_rate.unwrap() - 0.5).abs() < 1e-9);

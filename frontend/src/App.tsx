@@ -9,7 +9,7 @@ import { WalkForwardForm } from "./components/walkforward/WalkForwardForm";
 import { WalkForwardResultsPanel } from "./components/walkforward/WalkForwardResultsPanel";
 import { TradingConsole } from "./components/trading/TradingConsole";
 import { useTradeConsole } from "./hooks/useTradeConsole";
-import { useStrategies } from "./hooks/useStrategies";
+import { StrategyReloadContext, useStrategies } from "./hooks/useStrategies";
 import { useDatasets } from "./hooks/useDatasets";
 import { usePortfolio } from "./hooks/usePortfolio";
 import { useRunHistory } from "./hooks/useRunHistory";
@@ -39,7 +39,7 @@ function HealthBadge({
 }
 
 export default function App() {
-  const { strategies, health, loading, error: loadError } = useStrategies();
+  const { strategies, health, loading, error: loadError, reload: reloadStrategies } = useStrategies();
   const { datasets } = useDatasets();
   const form = usePortfolioForm(strategies);
   const { result, status, error, run, restore } = usePortfolio();
@@ -87,6 +87,7 @@ export default function App() {
     }`;
 
   return (
+    <StrategyReloadContext.Provider value={reloadStrategies}>
     <div className="min-h-screen bg-slate-900 text-slate-100">
       <header className="border-b border-slate-800 bg-slate-900/80 px-6 py-4">
         <div className="mx-auto flex max-w-7xl items-center justify-between">
@@ -206,5 +207,6 @@ export default function App() {
         )}
       </main>
     </div>
+    </StrategyReloadContext.Provider>
   );
 }

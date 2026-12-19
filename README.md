@@ -5,9 +5,12 @@
 [![CI](https://github.com/ggange/rusty-finance/actions/workflows/ci.yml/badge.svg)](https://github.com/ggange/rusty-finance/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Backtest technical strategies over real OHLCV data, optimise portfolio weights,
+Backtest technical strategies, or your own written as a short Python class,
+over real OHLCV data for equities and crypto. Optimise portfolio weights,
 validate out-of-sample with walk-forward analysis, and run the surviving
-strategies through a simulated trading loop with risk limits and a kill switch.
+strategies through a trading loop with risk limits and a kill switch, either
+simulated or against an Alpaca **paper** account (equities, crypto, and long
+options).
 
 ![Walk-forward validation of RSI on MSFT — five rolling folds comparing in-sample and out-of-sample Sharpe, with each fold's train and test window, selected parameters, and resulting scores](docs/images/walkforward.png)
 
@@ -28,6 +31,11 @@ strategies through a simulated trading loop with risk limits and a kill switch.
   on real data it comes back below the 95 % bar. Probability-of-backtest-overfitting
   is the remaining active item; until it ships, that doc says so rather than
   implying otherwise.
+- **Write a strategy as a Python class and get the whole toolchain.** Drop a file
+  in `strategies/`; it appears in the UI, reloads on save, and gets bootstrap CIs,
+  the deflated Sharpe, walk-forward, portfolios and the trading loop for free.
+  A port of a built-in reproduces it trade for trade
+  ([docs/STRATEGY-SDK.md](docs/STRATEGY-SDK.md)).
 - **Compute in Rust, orchestration in Python.** The engine, metrics, optimiser
   and walk-forward loop are Rust; PyO3 exposes them to a FastAPI layer, so the
   hot path stays fast without giving up the Python ecosystem.
@@ -44,6 +52,7 @@ strategies through a simulated trading loop with risk limits and a kill switch.
 | Doc | What it's for |
 |---|---|
 | **[docs/USER-GUIDE.md](docs/USER-GUIDE.md)** | **Start here if you're using the platform.** A walkthrough of every tab, how to read the metrics, and the mistakes the defaults let you make |
+| [docs/STRATEGY-SDK.md](docs/STRATEGY-SDK.md) | Writing your own strategy in Python: the contract, parameters, indicators, examples |
 | [docs/READING-LIST.md](docs/READING-LIST.md) | Curated literature behind the engine, with a suggested reading order |
 | [docs/strategy-validation.md](docs/strategy-validation.md) | Walk-forward results for all six built-in strategies |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | What's built, what's next, and the decision log |
@@ -295,11 +304,37 @@ post-close revisions rather than keeping a stale copy. On a network error or an
 empty response the existing CSV is left untouched — a failed refresh never
 destroys history.
 
-## Trading Loop (dry-run)
+If the bar it refetched no longer matches the stored one (more than 0.1% apart),
+history was re-adjusted for a split or dividend, or the provider changed. The
+whole series is then refetched rather than appending new-basis bars onto
+old-basis history, which would show a split as a 90% crash.
 
-The loop turns a strategy signal on the latest bar into an order intent. It is
-**dry-run only** — `DryRunBroker` logs intents and writes them to SQLite; no
-broker is connected and no real order can be placed.
+### Alpaca as the data source
+
+```bash
+RUSTY_FINANCE_DATA_PROVIDER=alpaca make refresh SYMBOLS="AAPL BTC-USD"
+```
+
+Stocks come from `/v2/stocks/{symbol}/bars`, split- and dividend-adjusted, dated
+in New York time, from `ALPACA_DATA_FEED` (`iex` by default; `sip` for the
+consolidated tape, with requests ending 16 minutes ago to stay inside the free
+plan's delay). `<BASE>-USD` symbols are crypto, from `/v1beta3/crypto/us/bars`
+and dated in UTC, and are recorded in `data/datasets/_assets.json` as crypto
+traded as `BASE/USD`. yfinance stays the default and is an optional extra
+(`pip install -e "api/[yfinance]"`).
+
+## Trading Loop
+
+The loop turns a strategy signal on the latest bar into an order intent. By
+default it is **dry-run**: `DryRunBroker` logs intents and writes them to
+SQLite, and no order leaves the process. [Paper trading on Alpaca](#paper-trading-on-alpaca)
+connects it to a paper account. No live venue is supported.
+
+Built-in strategies are all-in/all-out (buy when flat, sell when long). A Python
+strategy returns a target from −1 to +1, and the loop trades the difference from
+what it holds, in whole shares (equities) or 1e-8 units (crypto), skipping changes
+inside the item's `rebalance_band` (default 5% of the allocation). Shorting needs
+`"allow_short": true` on the item, and never applies to crypto.
 
 Store a plan, and the scheduler will run it:
 
@@ -432,6 +467,7 @@ through `make_broker()`.
 |------------------------|-----------|
 | `dry_run` *(default)* | Instant complete fills, positions in process memory |
 | `paper_sim` | Simulated venue with **books in SQLite** — survives restart |
+| `alpaca_paper` | Alpaca's **paper** API. Needs `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`; refuses to start without them |
 
 | Env var | Default | Purpose |
 |---------|---------|---------|
@@ -439,8 +475,9 @@ through `make_broker()`.
 | `RUSTY_FINANCE_BROKER_FILL_RATIO` | `1.0` | `<1` produces partial fills |
 
 An unrecognised broker name falls back to `dry_run` with a warning rather than
-failing open into something unexpected. Neither shipped broker is live —
-`is_live` is False for both, and `GET /trade/broker` reports what's configured.
+failing open into something unexpected. No shipped broker is live (`is_live` is
+False for all three), and `GET /trade/broker` reports what's configured,
+including whether the venue is `simulated`.
 
 Use `paper_sim` for a soak. `dry_run` keeps positions in process memory, so
 after a restart it reports an empty venue and reconciliation shows phantom
@@ -453,6 +490,72 @@ RUSTY_FINANCE_BROKER=paper_sim \
 RUSTY_FINANCE_BROKER_SLIPPAGE=0.0008 \
   uvicorn api.main:app
 ```
+
+## Paper trading on Alpaca
+
+**Paper only, by construction.** The trading host is hard-coded to
+`https://paper-api.alpaca.markets` with no override, and key IDs that don't start
+with `PK` (Alpaca's paper prefix) are refused. Keys come only from the
+environment, are sent only as request headers, and never appear in logs, errors
+or API responses.
+
+```bash
+cp .env.example .env          # gitignored; scripts/dev.sh loads it
+# fill in APCA_API_KEY_ID / APCA_API_SECRET_KEY from the Paper dashboard
+RUSTY_FINANCE_BROKER=alpaca_paper make dev
+```
+
+At boot the API logs the paper account's status and buying power. Then:
+
+1. **Set limits first.** A real venue `requires_limits`: with no global risk
+   limits stored, every order is refused (`POST /trade/limits`).
+2. **Store plans** as usual. Equity items tick after the close (16:30 ET) and go
+   out as market `day` orders, which fill at the next open, as the backtest's
+   `next_open` assumes. Crypto items (`BTC-USD.csv`) tick at 00:05 UTC daily as
+   market `gtc` orders with fractional quantities.
+3. **Orders carry our ID.** Each is written to SQLite *before* submission, with
+   `client_order_id = rf-<intent>-<random>`, so an order whose submit call timed
+   out is found again by that ID instead of being resubmitted. You'll see the
+   IDs in Alpaca's dashboard.
+4. **Reconciliation guards orders.** The paper account's positions are compared
+   with the ledger summed over every plan. A symbol that drifted (say, you traded
+   it by hand in the dashboard) gets no new orders until it's back in sync,
+   because a stale sell could otherwise open a short.
+5. **The kill switch cancels at the venue.** Engaging it cancels every open
+   Alpaca order, so a queued market order doesn't fill at the next open.
+
+### Options (paper, long premium only, not backtested)
+
+A plan item with an `options` leg expresses its strategy's target through
+options instead of shares. The strategy still runs on the underlying's daily
+bars:
+
+```json
+{"dataset": "AAPL.csv", "strategy": {"type": "py:examples.sma_cross"},
+ "cash_allocation": 5000, "allow_short": true,
+ "options": {"dte_min": 20, "dte_max": 45, "moneyness_pct": 0.05, "roll_dte": 7}}
+```
+
+- A positive target buys calls and a negative one buys puts (puts need
+  `allow_short`). Zero closes.
+- The contract is the strike nearest underlying × (1 ± `moneyness_pct`),
+  expiring in `dte_min`..`dte_max` days, priced from Alpaca's option chain.
+  Size is ⌊|target| × allocation ÷ (premium × 100)⌋ contracts.
+- Orders are `day` limits at the mid, placed by a 09:35 ET job, because Alpaca
+  only accepts options orders in market hours. The signal is the same one the
+  16:30 job computed, from the last completed bar.
+- A contract with fewer than `roll_dte` days left is closed and replaced, so
+  nothing is held into expiry.
+- **Writing options is refused** by the risk engine. Closing a long is always
+  allowed.
+
+This is **not backtested**: the results you see for the strategy are the
+underlying's, and option P&L also depends on volatility and time decay that
+the engine doesn't model. The plan editor says so on any item with an options
+leg. The account needs an options trading level (the boot log prints
+`options_level`); an order the venue refuses is recorded as rejected. Quotes come from the free `indicative` feed unless
+`ALPACA_OPTIONS_FEED=opra`, so a limit at its mid only approximates the real
+market.
 
 ## Soak Reporting
 

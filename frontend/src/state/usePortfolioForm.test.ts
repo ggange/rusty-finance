@@ -12,12 +12,33 @@ const STRATEGIES: StrategyMeta[] = [
       { name: "short_window", type: "integer", default: 12, min: 1 },
       { name: "long_window", type: "integer", default: 26, min: 1 },
     ],
+    source: "builtin",
+    asset_classes: ["crypto", "equity"],
+    allow_short: false,
+    error: null,
   },
   {
     type: "rsi",
     name: "RSI",
     description: "",
     params: [{ name: "period", type: "integer", default: 14, min: 2 }],
+    source: "builtin",
+    asset_classes: ["crypto", "equity"],
+    allow_short: false,
+    error: null,
+  },
+  {
+    type: "py:mine",
+    name: "Mine",
+    description: "",
+    params: [
+      { name: "window", type: "integer", default: 50, min: 2 },
+      { name: "mode", type: "choice", default: "sma", choices: ["sma", "ema"] },
+    ],
+    source: "python",
+    asset_classes: ["equity"],
+    allow_short: true,
+    error: null,
   },
 ];
 
@@ -113,6 +134,26 @@ describe("usePortfolioForm.buildRequest", () => {
     expect(result.current.buildRequest()!.assets[0].strategy).toEqual({
       type: "rsi",
       period: 22,
+    });
+  });
+
+  it("sends a Python strategy's declared params as they are, strings included", () => {
+    const { result } = setup();
+    const id = () => result.current.assets[0].id;
+    act(() => {
+      result.current.setAssetSourceDataset(id(), "X.csv", CANDLES, "X");
+    });
+    act(() => {
+      result.current.setAssetStrategyType(id(), "py:mine");
+    });
+    act(() => {
+      result.current.setAssetParam(id(), "mode", "ema");
+    });
+
+    expect(result.current.buildRequest()!.assets[0].strategy).toEqual({
+      type: "py:mine",
+      window: 50,
+      mode: "ema",
     });
   });
 

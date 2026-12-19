@@ -1,0 +1,167 @@
+{
+  "portfolio/AAPL+SPY+MSFT/ema_dynamic_rp": {
+    "hash": "698fc9446b2d47eb",
+    "sharpe_ratio": "0.8247069515337642",
+    "total_return": "0.9173643583189213",
+    "trade_count": "150"
+  },
+  "run/AAPL/bbands_20_2/close": {
+    "hash": "e15569bf21c98c10",
+    "sharpe_ratio": "0.5264111405310572",
+    "total_return": "0.8565629225235021",
+    "trade_count": "40"
+  },
+  "run/AAPL/bbands_20_2/next_open": {
+    "hash": "90f9cc275fba0a73",
+    "sharpe_ratio": "0.5110785029957555",
+    "total_return": "0.8184424439994487",
+    "trade_count": "40"
+  },
+  "run/AAPL/ma_ema_10_30/close": {
+    "hash": "6a5978d822c1553e",
+    "sharpe_ratio": "0.5745579388361014",
+    "total_return": "0.871606645793157",
+    "trade_count": "57"
+  },
+  "run/AAPL/ma_ema_10_30/next_open": {
+    "hash": "926f1c4b41e6e71d",
+    "sharpe_ratio": "0.5150708497878314",
+    "total_return": "0.733870069677099",
+    "trade_count": "57"
+  },
+  "run/AAPL/ma_sma_20_50/close": {
+    "hash": "c9bcac2f5524fe36",
+    "sharpe_ratio": "0.66588592583287",
+    "total_return": "1.1301426708557174",
+    "trade_count": "39"
+  },
+  "run/AAPL/ma_sma_20_50/next_open": {
+    "hash": "937026f4f07672ec",
+    "sharpe_ratio": "0.7064533180502129",
+    "total_return": "1.2472042471262612",
+    "trade_count": "39"
+  },
+  "run/AAPL/ma_wma_5_20/close": {
+    "hash": "6790fe65b936218c",
+    "sharpe_ratio": "0.8912351044389359",
+    "total_return": "1.8236383005863295",
+    "trade_count": "106"
+  },
+  "run/AAPL/ma_wma_5_20/next_open": {
+    "hash": "bbac596d6b5f89bb",
+    "sharpe_ratio": "0.8769945435720454",
+    "total_return": "1.8285117872981735",
+    "trade_count": "105"
+  },
+  "run/AAPL/macd_12_26_9/close": {
+    "hash": "6aee58a7ac1092a0",
+    "sharpe_ratio": "0.9359409339966107",
+    "total_return": "1.8858843162204897",
+    "trade_count": "120"
+  },
+  "run/AAPL/macd_12_26_9/next_open": {
+    "hash": "fe4ed0f522041b87",
+    "sharpe_ratio": "0.8336448269735348",
+    "total_return": "1.5348351045717066",
+    "trade_count": "119"
+  },
+  "run/AAPL/rsi_14/close": {
+    "hash": "0a20538794a6e8b2",
+    "sharpe_ratio": "0.5600471786362982",
+    "total_return": "0.9144327101203926",
+    "trade_count": "14"
+  },
+  "run/AAPL/rsi_14/next_open": {
+    "hash": "c94b57612eac8889",
+    "sharpe_ratio": "0.5774180762983083",
+    "total_return": "0.9685180889085452",
+    "trade_count": "15"
+  },
+  "run/SPY/bbands_20_2/close": {
+    "hash": "12585f75affeb17d",
+    "sharpe_ratio": "0.654636639958156",
+    "total_return": "0.8971017569824231",
+    "trade_count": "37"
+  },
+  "run/SPY/bbands_20_2/next_open": {
+    "hash": "24d10420ed143be4",
+    "sharpe_ratio": "0.6012547806496648",
+    "total_return": "0.7784862828579611",
+    "trade_count": "37"
+  },
+  "run/SPY/ma_ema_10_30/close": {
+    "hash": "6578df1e71678426",
+    "sharpe_ratio": "1.0526860657482873",
+    "total_return": "1.1583684743911786",
+    "trade_count": "40"
+  },
+  "run/SPY/ma_ema_10_30/next_open": {
+    "hash": "18f06cfa85470f4a",
+    "sharpe_ratio": "0.9936624435697696",
+    "total_return": "1.0813990274161358",
+    "trade_count": "40"
+  },
+  "run/SPY/ma_sma_20_50/close": {
+    "hash": "e6257c24038c08f8",
+    "sharpe_ratio": "0.745463240417538",
+    "total_return": "0.7103692271713276",
+    "trade_count": "27"
+  },
+  "run/SPY/ma_sma_20_50/next_open": {
+    "hash": "de91e1b07609f645",
+    "sharpe_ratio": "0.7736575817281804",
+    "total_return": "0.7529297921595541",
+    "trade_count": "27"
+  },
+  "run/SPY/ma_wma_5_20/close": {
+    "hash": "f12d76fcffa95f38",
+    "sharpe_ratio": "0.648712412068049",
+    "total_return": "0.568332192909248",
+    "trade_count": "116"
+  },
+  "run/SPY/ma_wma_5_20/next_open": {
+    "hash": "040b4fce94c3ce58",
+    "sharpe_ratio": "0.8715232304706771",
+    "total_return": "0.8598824313085385",
+    "trade_count": "116"
+  },
+  "run/SPY/macd_12_26_9/close": {
+    "hash": "aa0bb8fb3c7bf37f",
+    "sharpe_ratio": "0.6539304676284253",
+    "total_return": "0.5552547157379253",
+    "trade_count": "142"
+  },
+  "run/SPY/macd_12_26_9/next_open": {
+    "hash": "15068dbb20ae82fa",
+    "sharpe_ratio": "0.5758492747362669",
+    "total_return": "0.4719260439220001",
+    "trade_count": "142"
+  },
+  "run/SPY/rsi_14/close": {
+    "hash": "01e712dc1cabc510",
+    "sharpe_ratio": "0.5022301377027696",
+    "total_return": "0.56845968587494",
+    "trade_count": "12"
+  },
+  "run/SPY/rsi_14/next_open": {
+    "hash": "47ffbbf353c99eb3",
+    "sharpe_ratio": "0.5063612730711681",
+    "total_return": "0.5774468329662421",
+    "trade_count": "13"
+  },
+  "sweep/AAPL/ma_sma/deflated": {
+    "hash": "05dd724280e44813"
+  },
+  "walkforward/AAPL/bollinger_bands": {
+    "hash": "9e5d43dc924597ca"
+  },
+  "walkforward/AAPL/ma_sma": {
+    "hash": "70808d95bbde9267"
+  },
+  "walkforward/AAPL/macd": {
+    "hash": "e70802335634b48a"
+  },
+  "walkforward/AAPL/rsi": {
+    "hash": "7485614b806190df"
+  }
+}

@@ -86,6 +86,8 @@ export const paperBroker: BrokerInfo = {
   fill_ratio: 1,
   name: "paper_sim",
   is_live: false,
+  simulated: true,
+  requires_limits: false,
 };
 
 export const liveBroker: BrokerInfo = {
@@ -94,6 +96,8 @@ export const liveBroker: BrokerInfo = {
   fill_ratio: 1,
   name: "alpaca",
   is_live: true,
+  simulated: false,
+  requires_limits: true,
 };
 
 export const killSwitchOff: KillSwitch = {
@@ -266,6 +270,12 @@ export const soak: SoakReport = {
     mean: 8,
     worst: 8,
     note: "positive = execution worse than the backtest assumed",
+    vs_next_open: {
+      samples: 20,
+      mean: 12.5,
+      worst: 41.2,
+      note: "fill vs the open of the bar after the signal",
+    },
   },
   realized_pnl: 1420.56,
 };

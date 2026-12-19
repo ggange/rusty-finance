@@ -23,7 +23,7 @@ use crate::bootstrap::BootstrapConfig;
 use crate::data::Candle;
 use crate::engine::{BacktestEngine, FillTiming};
 use crate::metrics::Metrics;
-use crate::portfolio::{EquityPoint, ExecutionCosts, Portfolio, TradeRecord};
+use crate::portfolio::{AssetRules, EquityPoint, ExecutionCosts, Portfolio, TradeRecord};
 use crate::strategy::ma::{MAType, MovingAverageCrossover};
 use crate::strategy::macd::MACD;
 use crate::strategy::rsi::RSI;
@@ -106,6 +106,37 @@ pub fn run_walk_forward(
     fill_timing: FillTiming,
     bootstrap: &BootstrapConfig,
 ) -> Result<WalkForwardResult, String> {
+    run_walk_forward_with(
+        candles, strategy_grid, n_windows, train_frac, metric, initial_cash, costs,
+        fill_timing, bootstrap, &AssetRules::equity(), &build_strategy_from_value,
+    )
+}
+
+/// Builds a fresh strategy from one grid entry. Each call must return a new,
+/// cold instance: walk-forward builds one per (fold, candidate) and relies on
+/// none of them sharing state.
+pub type StrategyFactory<'a> = &'a dyn Fn(&Value) -> Result<Box<dyn Strategy>, String>;
+
+/// [`run_walk_forward`] under explicit asset rules and with a caller-supplied
+/// strategy factory.
+///
+/// The factory is how strategies this crate doesn't know about — the Python
+/// plugins the bindings load — take part in walk-forward without the core
+/// depending on them. [`run_walk_forward`] passes the built-in factory.
+#[allow(clippy::too_many_arguments)]
+pub fn run_walk_forward_with(
+    candles: &[Candle],
+    strategy_grid: &[Value],
+    n_windows: usize,
+    train_frac: f64,
+    metric: &str,
+    initial_cash: f64,
+    costs: ExecutionCosts,
+    fill_timing: FillTiming,
+    bootstrap: &BootstrapConfig,
+    rules: &AssetRules,
+    factory: StrategyFactory,
+) -> Result<WalkForwardResult, String> {
     if n_windows < 2 {
         return Err(format!("n_windows must be >= 2, got {n_windows}"));
     }
@@ -150,7 +181,7 @@ pub fn run_walk_forward(
         let mut train_metrics_vec: Vec<Metrics> = Vec::with_capacity(strategy_grid.len());
 
         for spec_val in strategy_grid.iter() {
-            let m = run_one(spec_val, train, initial_cash, &costs, fill_timing)?;
+            let m = run_one(spec_val, train, initial_cash, &costs, fill_timing, rules, factory)?;
             candidates.push((metric_score(&m, metric), m.trade_count));
             train_metrics_vec.push(m);
         }
@@ -161,7 +192,7 @@ pub fn run_walk_forward(
         // slice so the indicators are primed the way a live deployment's would be.
         let best_spec = &strategy_grid[best_idx];
         let (test_metrics, test_returns) = run_test_warm_started(
-            best_spec, fold, train_len, initial_cash, &costs, fill_timing, bootstrap,
+            best_spec, fold, train_len, initial_cash, &costs, fill_timing, bootstrap, rules, factory,
         )?;
         pooled_oos.extend(test_returns);
         let train_metrics = train_metrics_vec.remove(best_idx);
@@ -194,7 +225,7 @@ pub fn run_walk_forward(
         });
     }
 
-    let oos_metrics = pool_out_of_sample(&pooled_oos, initial_cash, bootstrap);
+    let oos_metrics = pool_out_of_sample(&pooled_oos, initial_cash, bootstrap, rules.periods_per_year);
     Ok(WalkForwardResult { folds, oos_metrics })
 }
 
@@ -208,6 +239,7 @@ fn pool_out_of_sample(
     returns: &[f64],
     initial_cash: f64,
     bootstrap: &BootstrapConfig,
+    periods_per_year: f64,
 ) -> Option<Metrics> {
     if returns.len() < 2 {
         return None;
@@ -227,7 +259,7 @@ fn pool_out_of_sample(
     }
     // No trade log: win rate and trade count belong to the folds, not to a
     // stitched path that never existed as a single backtest.
-    Some(Metrics::compute(&curve, &[]).with_uncertainty(&curve, bootstrap))
+    Some(Metrics::compute_with(&curve, &[], periods_per_year).with_uncertainty(&curve, bootstrap))
 }
 
 /// Pick the winning grid index from `(score, trade_count)` pairs.
@@ -300,9 +332,13 @@ fn run_test_warm_started(
     costs: &ExecutionCosts,
     fill_timing: FillTiming,
     bootstrap: &BootstrapConfig,
+    rules: &AssetRules,
+    factory: StrategyFactory,
 ) -> Result<(Metrics, Vec<f64>), String> {
-    let strategy = build_strategy_from_value(spec_val)?;
-    let portfolio = Portfolio::new(initial_cash, "WF".to_string()).with_costs(costs.clone());
+    let strategy = factory(spec_val)?;
+    let portfolio = Portfolio::new(initial_cash, "WF".to_string())
+        .with_costs(costs.clone())
+        .with_rules(*rules);
     let mut engine = BacktestEngine::new(strategy, portfolio).with_fill_timing(fill_timing);
     engine.run(fold);
     let result = engine.result();
@@ -323,7 +359,8 @@ fn run_test_warm_started(
     // out-of-sample returns into one series and bound *that*.
     let returns: Vec<f64> = curve.windows(2).map(|w| w[1].nav / w[0].nav - 1.0).collect();
 
-    let metrics = Metrics::compute(&curve, &trades).with_uncertainty(&curve, bootstrap);
+    let metrics = Metrics::compute_with(&curve, &trades, rules.periods_per_year)
+        .with_uncertainty(&curve, bootstrap);
     Ok((metrics, returns))
 }
 
@@ -334,9 +371,13 @@ fn run_one(
     initial_cash: f64,
     costs: &ExecutionCosts,
     fill_timing: FillTiming,
+    rules: &AssetRules,
+    factory: StrategyFactory,
 ) -> Result<Metrics, String> {
-    let strategy = build_strategy_from_value(spec_val)?;
-    let portfolio = Portfolio::new(initial_cash, "WF".to_string()).with_costs(costs.clone());
+    let strategy = factory(spec_val)?;
+    let portfolio = Portfolio::new(initial_cash, "WF".to_string())
+        .with_costs(costs.clone())
+        .with_rules(*rules);
     let mut engine = BacktestEngine::new(strategy, portfolio).with_fill_timing(fill_timing);
     engine.run(candles);
     Ok(engine.result().metrics)
@@ -377,7 +418,8 @@ enum StrategySpec {
     BollingerBands { period: usize, std_dev_mult: f64 },
 }
 
-fn build_strategy_from_value(v: &Value) -> Result<Box<dyn Strategy>, String> {
+/// The built-in strategy factory: parses a tagged spec into a native strategy.
+pub fn build_strategy_from_value(v: &Value) -> Result<Box<dyn Strategy>, String> {
     let spec: StrategySpec = serde_json::from_value(v.clone())
         .map_err(|e| format!("invalid strategy spec: {e}"))?;
     build_strategy(spec)
@@ -664,13 +706,13 @@ mod tests {
         .unwrap();
         let costs = ExecutionCosts::default();
 
-        let cold = run_one(&spec, &candles[35..50], 10_000.0, &costs, FillTiming::Close)
+        let cold = run_one(&spec, &candles[35..50], 10_000.0, &costs, FillTiming::Close, &AssetRules::equity(), &build_strategy_from_value)
             .expect("cold run should succeed");
         assert_eq!(cold.trade_count, 0, "a cold 15-bar slice cannot trade a 20-bar SMA");
 
         let (warm, warm_returns) = run_test_warm_started(
             &spec, &candles[0..50], 35, 10_000.0, &costs, FillTiming::Close,
-            &BootstrapConfig::off(),
+            &BootstrapConfig::off(), &AssetRules::equity(), &build_strategy_from_value,
         )
         .expect("warm run should succeed");
         assert!(

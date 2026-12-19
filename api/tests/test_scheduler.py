@@ -301,3 +301,84 @@ def test_plan_symbols_handles_empty_plans():
 
     assert plan_symbols([]) == []
     assert plan_symbols([{"items": []}]) == []
+
+
+# ─── Asset-class schedules ────────────────────────────────────────────────────
+
+@pytest.fixture()
+def mixed_plan(client, data_dir):
+    write_csv(data_dir / "ETH-USD.csv", make_candles([100.0] * 30 + [50.0]))
+    client.post("/trade/plans", json={"plan_id": "mix", "items": [
+        {"dataset": "BUY.csv", "strategy": RSI2, "cash_allocation": 10_000.0},
+        {"dataset": "ETH-USD.csv", "strategy": RSI2, "cash_allocation": 1_000.0},
+    ]})
+    return client
+
+
+def symbols_ticked(summary):
+    return [r["symbol"] for p in summary["results"] for r in p.get("results", [])]
+
+
+def test_the_crypto_job_ticks_only_crypto_items(mixed_plan, no_network):
+    import asyncio
+    from api import scheduler
+
+    summary = asyncio.run(scheduler.run_all_plans(asset_class="crypto"))
+    assert symbols_ticked(summary) == ["ETH/USD"]
+    assert no_network == [["ETH-USD"]]
+
+
+def test_the_equity_job_ticks_only_equity_items(mixed_plan, no_network):
+    import asyncio
+    from api import scheduler
+
+    summary = asyncio.run(scheduler.run_all_plans(asset_class="equity"))
+    assert symbols_ticked(summary) == ["BUY"]
+    assert no_network == [["BUY"]]
+
+
+def test_a_manual_run_ticks_every_item(mixed_plan, no_network):
+    body = mixed_plan.post("/trade/schedule/run").json()
+    assert sorted(symbols_ticked(body)) == ["BUY", "ETH/USD"]
+
+
+def test_crypto_cron_defaults_to_just_after_the_utc_close(monkeypatch):
+    from api import scheduler
+
+    cfg = scheduler.crypto_cron_config()
+    assert (cfg["day_of_week"], cfg["hour"], cfg["minute"], cfg["timezone"]) == ("*", 0, 5, "UTC")
+    monkeypatch.setenv("RUSTY_FINANCE_CRYPTO_SCHEDULER_MINUTE", "30")
+    assert scheduler.crypto_cron_config()["minute"] == 30
+
+
+def test_both_jobs_are_scheduled_and_reported(monkeypatch, tmp_path, data_dir):
+    monkeypatch.setenv("RUSTY_FINANCE_DB", str(tmp_path / "sched.db"))
+    monkeypatch.setenv("RUSTY_FINANCE_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("RUSTY_FINANCE_SCHEDULER", "1")
+    from api.main import app
+    with TestClient(app, raise_server_exceptions=False) as c:
+        body = c.get("/trade/schedule").json()
+    assert body["crypto"]["next_run"] is not None
+    assert body["crypto"]["cron"]["timezone"] == "UTC"
+
+
+def test_options_items_tick_only_in_the_options_job(client, data_dir, no_network):
+    import asyncio
+    from api import scheduler
+
+    client.post("/trade/plans", json={"plan_id": "o", "items": [
+        {"dataset": "BUY.csv", "strategy": RSI2, "cash_allocation": 10_000.0},
+        {"dataset": "HOLD.csv", "strategy": RSI2, "cash_allocation": 10_000.0, "options": {}},
+    ]})
+    eq = asyncio.run(scheduler.run_all_plans(asset_class="equity"))
+    op = asyncio.run(scheduler.run_all_plans(asset_class="option"))
+    assert symbols_ticked(eq) == ["BUY"]
+    assert symbols_ticked(op) == ["HOLD"]
+
+
+def test_the_options_job_runs_in_market_hours(monkeypatch):
+    from api import scheduler
+
+    cfg = scheduler.options_cron_config()
+    assert (cfg["day_of_week"], cfg["hour"], cfg["minute"], cfg["timezone"]) == (
+        "mon-fri", 9, 35, "America/New_York")

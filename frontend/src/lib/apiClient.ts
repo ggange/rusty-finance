@@ -60,6 +60,11 @@ async function toApiError(res: Response): Promise<Error> {
   if (typeof detail === "string") {
     return new Error(detail); // e.g. 503 engine-unavailable message
   }
+  if (detail && typeof detail === "object" && "traceback" in detail) {
+    // A strategy error: lead with the message, then the user's traceback,
+    // which points at the line in their own file.
+    return new Error(`${detail.message}\n\n${detail.traceback}`);
+  }
   return new Error(`Request failed (HTTP ${res.status})`);
 }
 
@@ -99,7 +104,9 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
 
 export const api = {
   health: () => request<HealthResponse>("/health"),
-  strategies: () => request<StrategiesResponse>("/strategies"),
+  /** `reload` re-imports every Python strategy file, not only edited ones. */
+  strategies: (reload = false) =>
+    request<StrategiesResponse>(reload ? "/strategies?reload=1" : "/strategies"),
   datasets: () => request<DatasetsResponse>("/datasets"),
   dataset: (name: string) =>
     request<DatasetCandlesResponse>(`/datasets/${encodeURIComponent(name)}`),

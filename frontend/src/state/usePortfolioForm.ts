@@ -6,6 +6,8 @@ import type {
   RebalanceConfig,
   WeightPolicy,
   StrategyMeta,
+  MAStrategy,
+  ParamValue,
   StrategyRequest,
   StrategyType,
 } from "../types/api";
@@ -24,7 +26,7 @@ export interface AssetConfig {
   /** Resolved candles for charting (dataset-fetched or uploaded). */
   candles: Candle[];
   strategyType: StrategyType;
-  params: Record<string, number>;
+  params: Record<string, ParamValue>;
   /** Relative weight; normalized server-side. */
   weight: number;
 }
@@ -35,7 +37,7 @@ export interface PortfolioForm {
   removeAsset: (id: string) => void;
   updateAsset: (id: string, patch: Partial<AssetConfig>) => void;
   setAssetStrategyType: (id: string, type: StrategyType) => void;
-  setAssetParam: (id: string, name: string, value: number) => void;
+  setAssetParam: (id: string, name: string, value: ParamValue) => void;
   setAssetSourceDataset: (id: string, name: string, candles: Candle[], symbol?: string) => void;
   setAssetSourceInline: (id: string, fileName: string, candles: Candle[]) => void;
 
@@ -66,26 +68,34 @@ export interface PortfolioForm {
   buildRequest: () => PortfolioRequest | null;
 }
 
-function seedParams(meta: StrategyMeta | undefined): Record<string, number> {
-  const out: Record<string, number> = {};
+function seedParams(meta: StrategyMeta | undefined): Record<string, ParamValue> {
+  const out: Record<string, ParamValue> = {};
   meta?.params.forEach((p) => {
     out[p.name] = p.default;
   });
   return out;
 }
 
-function buildStrategy(type: StrategyType, params: Record<string, number>): StrategyRequest {
+function num(v: ParamValue | undefined): number {
+  return typeof v === "number" ? v : Number(v);
+}
+
+function buildStrategy(type: StrategyType, params: Record<string, ParamValue>): StrategyRequest {
+  // A Python strategy takes exactly its declared params; the server validates them.
+  if (type.startsWith("py:")) {
+    return { ...params, type: type as `py:${string}` };
+  }
   if (type === "rsi") {
-    return { type: "rsi", period: params.period };
+    return { type: "rsi", period: num(params.period) };
   }
   if (type === "macd") {
-    return { type: "macd", fast_period: params.fast_period,
-      slow_period: params.slow_period, signal_period: params.signal_period };
+    return { type: "macd", fast_period: num(params.fast_period),
+      slow_period: num(params.slow_period), signal_period: num(params.signal_period) };
   }
   if (type === "bollinger_bands") {
-    return { type: "bollinger_bands", period: params.period, std_dev_mult: params.std_dev_mult };
+    return { type: "bollinger_bands", period: num(params.period), std_dev_mult: num(params.std_dev_mult) };
   }
-  return { type, short_window: params.short_window, long_window: params.long_window };
+  return { type: type as MAStrategy["type"], short_window: num(params.short_window), long_window: num(params.long_window) };
 }
 
 /**
@@ -155,7 +165,7 @@ export function usePortfolioForm(strategies: StrategyMeta[]): PortfolioForm {
     [strategies],
   );
 
-  const setAssetParam = useCallback((id: string, name: string, value: number) => {
+  const setAssetParam = useCallback((id: string, name: string, value: ParamValue) => {
     setAssets((prev) =>
       prev.map((a) =>
         a.id === id ? { ...a, params: { ...a.params, [name]: value } } : a,

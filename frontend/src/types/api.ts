@@ -11,7 +11,13 @@ export interface Candle {
 }
 
 // ─── Strategy selection (request side) ──────────────────────────────────────
-export type StrategyType = "ma_ema" | "ma_sma" | "ma_wma" | "rsi" | "macd" | "bollinger_bands";
+export type BuiltinStrategyType = "ma_ema" | "ma_sma" | "ma_wma" | "rsi" | "macd" | "bollinger_bands";
+/** A Python strategy from the strategies folder is keyed "py:<file>". */
+export type PythonStrategyType = `py:${string}`;
+export type StrategyType = BuiltinStrategyType | PythonStrategyType;
+
+/** A strategy parameter's value: numeric, or a string for "choice" params. */
+export type ParamValue = number | string;
 
 export interface MAStrategy {
   type: "ma_ema" | "ma_sma" | "ma_wma";
@@ -37,23 +43,44 @@ export interface BollingerBandsStrategy {
   std_dev_mult: number;
 }
 
-export type StrategyRequest = MAStrategy | RSIStrategy | MACDStrategy | BollingerBandsStrategy;
+/** A Python strategy: its key plus its declared params. */
+export type PythonStrategy = { type: PythonStrategyType } & Record<string, ParamValue>;
+
+export type StrategyRequest =
+  | MAStrategy
+  | RSIStrategy
+  | MACDStrategy
+  | BollingerBandsStrategy
+  | PythonStrategy;
 
 // ─── /strategies registry (metadata, response side) ─────────────────────────
 export interface StrategyParamMeta {
   name: string;
-  type: "integer" | "number";
-  default: number;
-  min: number;
+  type: "integer" | "number" | "choice";
+  default: ParamValue;
+  min?: number;
+  max?: number;
   step?: number;
+  /** The allowed values of a "choice" param. */
+  choices?: ParamValue[];
   description?: string;
 }
+
+export type AssetClass = "equity" | "crypto";
 
 export interface StrategyMeta {
   type: StrategyType;
   name: string; // human label, e.g. "EMA Crossover"
   description: string;
   params: StrategyParamMeta[];
+  /** "builtin" is implemented in Rust; "python" is a file in strategies/. */
+  source: "builtin" | "python";
+  asset_classes: AssetClass[];
+  allow_short: boolean;
+  /** The traceback when a Python strategy's file failed to load. */
+  error: string | null;
+  /** Path of a Python strategy's file, relative to the repo. */
+  file?: string | null;
 }
 
 export interface StrategiesResponse {
@@ -90,7 +117,8 @@ export type TradeAction = "Buy" | "Sell";
 export interface Trade {
   date: string;
   action: TradeAction;
-  shares: number;
+  /** Signed-size-free quantity: whole for equities, fractional for crypto. */
+  qty: number;
   price: number;
   commission: number;
   cash_after: number;
@@ -146,8 +174,22 @@ export interface Benchmark {
   cagr: number;
 }
 
+/** Signed position as a fraction of NAV on each bar: -1 fully short, +1 fully long. */
+export interface ExposurePoint {
+  date: string;
+  exposure: number;
+}
+
+export interface PlotPoint {
+  date: string;
+  value: number;
+}
+
 export interface BacktestResponse {
   equity_curve: EquityPoint[];
+  exposure: ExposurePoint[];
+  /** Series a Python strategy recorded with self.plot(name, value). */
+  plots?: Record<string, PlotPoint[]>;
   trades: Trade[];
   metrics: Metrics;
   benchmark: Benchmark;
@@ -450,10 +492,23 @@ export interface WalkForwardResponse {
 // ─── /trade/* — the live trading loop ───────────────────────────────────────
 // Mirrors api/trading.py, api/scheduler.py, api/risk.py and api/broker.py.
 
+/** Express an item's signal through long calls/puts. Paper only; not backtested. */
+export interface OptionsLeg {
+  dte_min: number;
+  dte_max: number;
+  moneyness_pct: number;
+  roll_dte: number;
+}
+
 export interface TradePlanItem {
   dataset: string;
   strategy: StrategyRequest;
   cash_allocation: number;
+  /** Consent to go short when the strategy targets below zero (never crypto). */
+  allow_short?: boolean;
+  /** Skip rebalances worth at most this fraction of the allocation. */
+  rebalance_band?: number | null;
+  options?: OptionsLeg | null;
 }
 
 export interface TradePlan {
@@ -596,11 +651,21 @@ export interface TradeIntent {
 
 export interface TickItemResult {
   symbol: string;
-  signal: "buy" | "sell" | "hold";
-  date: string;
-  close: number;
+  asset_class?: AssetClass;
+  /** "target" for Python strategies; null when the item was skipped. */
+  signal: "buy" | "sell" | "hold" | "target" | null;
+  /** A Python strategy's standing target in [-1, 1]. */
+  target?: number | null;
+  date: string | null;
+  close: number | null;
   /** Null when the signal produced no action (e.g. hold, or already flat). */
   intent: TradeIntent | null;
+  /** Why nothing was decided, e.g. reconciliation drift at a real venue. */
+  skipped?: string;
+  /** "option" when the item trades through an options leg. */
+  instrument?: "option";
+  /** An options item's orders (a close and an open, when rolling or flipping). */
+  orders?: Array<Record<string, unknown>>;
 }
 
 export interface DriftRow {
@@ -687,8 +752,22 @@ export interface BrokerInfo {
   slippage: number;
   fill_ratio: number;
   name: string;
-  /** True when orders reach a real venue. Gates fail-closed risk checks. */
+  /** True when orders can move real money. */
   is_live: boolean;
+  /**
+   * True when fills are computed by us, not reported by a venue. The
+   * close-based slippage figure is circular when this is true. A paper venue
+   * (e.g. Alpaca paper) is neither live nor simulated.
+   */
+  simulated: boolean;
+  /** Whether the fail-closed risk check applies (risk limits must be set). */
+  requires_limits: boolean;
+}
+
+export interface BpsSummary {
+  samples: number;
+  mean: number | null;
+  worst: number | null;
 }
 
 export interface SoakReport {
@@ -698,11 +777,11 @@ export interface SoakReport {
   rejected: number;
   /** Filled qty over requested qty; null when nothing was requested. */
   fill_rate: number | null;
-  slippage_bps: {
-    samples: number;
-    mean: number | null;
-    worst: number | null;
+  /** Fill vs the signal bar's close. Positive = worse than assumed. */
+  slippage_bps: BpsSummary & {
     note: string;
+    /** Fill vs the next bar's open — what the backtest's next_open assumes. */
+    vs_next_open: BpsSummary & { note: string };
   };
   realized_pnl: number;
 }
@@ -711,5 +790,7 @@ export interface SoakReport {
 export interface ApiErrorBody {
   detail?:
     | string
-    | Array<{ loc: (string | number)[]; msg: string; type: string }>;
+    | Array<{ loc: (string | number)[]; msg: string; type: string }>
+    /** A user strategy raised: its message and its own Python traceback. */
+    | { message: string; traceback: string };
 }
