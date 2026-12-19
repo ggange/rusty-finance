@@ -12,6 +12,14 @@
 //! with Rust's shortest round-trip formatting, which differs whenever a bit
 //! does.
 //!
+//! **What is bit-exact, and what is not.** The equity curve and the trade log
+//! come from `+ - * /` and `sqrt` alone, which IEEE 754 rounds identically on
+//! every platform, so they are compared bit for bit. Metrics also pass through
+//! `powf` (CAGR), `ln`/`exp`/`erf` (bootstrap intervals, the deflated Sharpe,
+//! risk), whose last bit is the platform's libm's choice and differs between
+//! macOS and glibc. Those are compared to 10 significant digits
+//! ([`fuzzy`]): far below anything a metric could mean, far above libm noise.
+//!
 //! Regenerate (only when a change is *meant* to move results) with:
 //!     UPDATE_SNAPSHOTS=1 cargo test -p backtesting --test snapshot_test
 
@@ -68,6 +76,23 @@ fn fnv1a(text: &str) -> String {
     format!("{h:016x}")
 }
 
+/// Rounds every float to 10 significant digits, for values that went through
+/// libm (see the module docs). Integers and strings are left alone.
+fn fuzzy(v: Value) -> Value {
+    match v {
+        Value::Number(n) if n.is_f64() => Value::String(format!("{:.9e}", n.as_f64().unwrap())),
+        Value::Array(a) => Value::Array(a.into_iter().map(fuzzy).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, fuzzy(v))).collect()),
+        other => other,
+    }
+}
+
+/// A libm-dependent value at 10 significant digits, serialized through
+/// `Value`, whose maps are sorted, so a `HashMap` field's order can't matter.
+fn fuzzy_json<T: serde::Serialize>(v: &T) -> String {
+    fuzzy(serde_json::to_value(v).unwrap()).to_string()
+}
+
 fn project_result(r: &BacktestResult) -> String {
     let mut s = String::new();
     for p in &r.equity_curve {
@@ -80,8 +105,9 @@ fn project_result(r: &BacktestResult) -> String {
         )
         .unwrap();
     }
-    writeln!(s, "M {}", serde_json::to_string(&r.metrics).unwrap()).unwrap();
-    writeln!(s, "B {:?} {:?}", r.benchmark.total_return, r.benchmark.cagr).unwrap();
+    writeln!(s, "M {}", fuzzy_json(&r.metrics)).unwrap();
+    // total_return is arithmetic; cagr goes through powf.
+    writeln!(s, "B {:?} {}", r.benchmark.total_return, fuzzy_json(&r.benchmark.cagr)).unwrap();
     s
 }
 
@@ -96,12 +122,6 @@ fn case(projection: &str, metrics: &Value) -> Value {
         "total_return": metrics["total_return"].to_string(),
         "trade_count": metrics["trade_count"].to_string(),
     })
-}
-
-/// Serialize through `Value`, whose maps are sorted, so a `HashMap` field's
-/// iteration order can't change the text.
-fn canonical<T: serde::Serialize>(v: &T) -> String {
-    serde_json::to_value(v).unwrap().to_string()
 }
 
 // ─── Cases ────────────────────────────────────────────────────────────────────
@@ -141,7 +161,9 @@ fn all_cases() -> BTreeMap<String, Value> {
     for (family, grid) in grids {
         let wf = run_walk_forward(&candles, &grid, 4, 0.7, "sharpe_ratio", 10_000.0, costs(), FillTiming::NextOpen, &boot)
             .expect("walk-forward should run");
-        let text = canonical(&wf);
+        // Fold equity curves are covered bit-exact by the run cases above; the
+        // folds' metrics and confidence intervals are libm-dependent.
+        let text = fuzzy_json(&wf);
         out.insert(format!("walkforward/AAPL/{family}"), json!({ "hash": fnv1a(&text) }));
     }
 
@@ -156,7 +178,7 @@ fn all_cases() -> BTreeMap<String, Value> {
     }
     let trials: Vec<Trial> = trials_data.iter().map(|(sr, rets, n)| Trial { annualized_sharpe: *sr, returns: rets, trade_count: *n }).collect();
     let dsr = deflate(&trials, &DeflationConfig::default()).expect("deflation should compute");
-    out.insert("sweep/AAPL/ma_sma/deflated".into(), json!({ "hash": fnv1a(&serde_json::to_string(&dsr).unwrap()) }));
+    out.insert("sweep/AAPL/ma_sma/deflated".into(), json!({ "hash": fnv1a(&fuzzy_json(&dsr)) }));
 
     // A rebalanced, optimized three-asset portfolio.
     let assets: Vec<PortfolioAsset> = [("AAPL", 1.0), ("SPY", 1.0), ("MSFT", 2.0)]
@@ -178,8 +200,8 @@ fn all_cases() -> BTreeMap<String, Value> {
     for p in &pr.equity_curve {
         writeln!(text, "E {} {:?}", p.date, p.nav).unwrap();
     }
-    writeln!(text, "M {}", serde_json::to_string(&pr.metrics).unwrap()).unwrap();
-    writeln!(text, "R {}", serde_json::to_string(&pr.risk).unwrap()).unwrap();
+    writeln!(text, "M {}", fuzzy_json(&pr.metrics)).unwrap();
+    writeln!(text, "R {}", fuzzy_json(&pr.risk)).unwrap();
     for a in &pr.assets {
         text.push_str(&project_result(&a.result));
     }
