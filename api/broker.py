@@ -183,38 +183,71 @@ class Broker(ABC):
         """Release network resources. Called once at shutdown."""
 
 
-class DryRunBroker(Broker):
-    """Logs intents and fills them instantly and completely. Touches no money.
+def simulate_fill(
+    intent: OrderIntent,
+    broker_order_id: str,
+    fill_ratio: float = 1.0,
+    slippage: float = 0.0,
+    reject_symbols: set[str] | frozenset[str] = frozenset(),
+) -> BrokerOrder:
+    """The simulated venues' one fill model.
 
-    It keeps an internal position map so reconciliation is exercised against a
-    real second source of truth rather than trivially agreeing with the ledger.
+    A symbol in `reject_symbols` is rejected outright. Otherwise `fill_ratio`
+    of the order fills at once, at the intent's price slipped against us (buys
+    up, sells down); the rest stays open. Nothing filled is "accepted".
+    """
+    if intent.symbol in reject_symbols:
+        return BrokerOrder(broker_order_id, "rejected", reason="symbol rejected by venue")
+    filled = intent.qty * fill_ratio
+    direction = 1 if intent.side == "buy" else -1
+    price = intent.price * (1 + direction * slippage)
+    if filled <= 0:
+        status = "accepted"
+    elif filled < intent.qty:
+        status = "partially_filled"
+    else:
+        status = "filled"
+    return BrokerOrder(broker_order_id, status, filled_qty=filled,
+                       avg_fill_price=price if filled else 0.0)
+
+
+class SimulatedPaperBroker(Broker):
+    """A configurable stand-in that models the messy parts of a real venue.
+
+    Exists so the order lifecycle — partial fills, rejections, orders that stay
+    open across ticks — can be exercised before any vendor is chosen. Still not
+    live: `is_live` is False and no money moves. Its books live in memory.
+
+    `fill_ratio` < 1 produces a partial fill; `reject_symbols` rejects outright.
     """
 
-    name = "dry_run"
+    name = "simulated_paper"
     is_live = False
+    _id_prefix = "sim"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        fill_ratio: float = 1.0,
+        reject_symbols: frozenset[str] | set[str] | None = None,
+        slippage: float = 0.0,
+    ) -> None:
+        self.fill_ratio = fill_ratio
+        self.reject_symbols = set(reject_symbols or ())
+        self.slippage = slippage
         self._orders: dict[str, BrokerOrder] = {}
         self._by_client: dict[str, str] = {}
         self._positions: dict[str, dict] = {}
         self._ids = count(1)
 
     async def submit(self, intent: OrderIntent) -> BrokerOrder:
-        logger.info(
-            "DRY-RUN %s %s qty=%.4f price=%.4f reason=%r strategy=%s",
-            intent.side.upper(), intent.symbol, intent.qty, intent.price,
-            intent.reason, intent.strategy,
-        )
-        order = BrokerOrder(
-            broker_order_id=f"dry-{next(self._ids)}",
-            status="filled",
-            filled_qty=intent.qty,
-            avg_fill_price=intent.price,
-        )
-        self._orders[order.broker_order_id] = order
+        oid = f"{self._id_prefix}-{next(self._ids)}"
         if intent.client_order_id:
-            self._by_client[intent.client_order_id] = order.broker_order_id
-        apply_fill(self._positions, intent.symbol, intent.side, intent.qty, intent.price)
+            self._by_client[intent.client_order_id] = oid
+        order = simulate_fill(intent, oid, self.fill_ratio, self.slippage, self.reject_symbols)
+        self._orders[oid] = order
+        if order.filled_qty > 0:
+            apply_fill(self._positions, intent.symbol, intent.side,
+                       order.filled_qty, order.avg_fill_price)
         return order
 
     async def get_order(self, broker_order_id: str) -> BrokerOrder | None:
@@ -228,6 +261,29 @@ class DryRunBroker(Broker):
         return [p for p in self._positions.values() if p["qty"] != 0]
 
 
+class DryRunBroker(SimulatedPaperBroker):
+    """Logs intents and fills them instantly and completely. Touches no money.
+
+    A perfect simulator: everything fills, at the intent's price. It keeps an
+    internal position map so reconciliation is exercised against a real second
+    source of truth rather than trivially agreeing with the ledger.
+    """
+
+    name = "dry_run"
+    _id_prefix = "dry"
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    async def submit(self, intent: OrderIntent) -> BrokerOrder:
+        logger.info(
+            "DRY-RUN %s %s qty=%.4f price=%.4f reason=%r strategy=%s",
+            intent.side.upper(), intent.symbol, intent.qty, intent.price,
+            intent.reason, intent.strategy,
+        )
+        return await super().submit(intent)
+
+
 class PersistentPaperBroker(Broker):
     """A simulated venue whose books live in SQLite.
 
@@ -238,6 +294,7 @@ class PersistentPaperBroker(Broker):
     independently of our ledger so the comparison still means something.
 
     Not live — no money moves — but it behaves like a venue across restarts.
+    Fills follow the same model as `SimulatedPaperBroker` (`simulate_fill`).
     """
 
     name = "paper_sim"
@@ -253,43 +310,25 @@ class PersistentPaperBroker(Broker):
         import api.db as db
 
         seq = await db.venue_next_order_seq(self.name)
-        oid = f"{self.name}-{seq}"
-
-        if intent.symbol in self.reject_symbols:
-            order = BrokerOrder(oid, "rejected", reason="symbol rejected by venue")
-            await db.venue_record_order(
-                oid, self.name, intent.symbol, intent.side, intent.qty,
-                order.status, reason=order.reason, signal_price=intent.price,
-                client_order_id=intent.client_order_id,
-            )
-            return order
-
-        filled = intent.qty * self.fill_ratio
-        direction = 1 if intent.side == "buy" else -1
-        price = intent.price * (1 + direction * self.slippage)
-
-        if filled <= 0:
-            status = "accepted"
-        elif filled < intent.qty:
-            status = "partially_filled"
-        else:
-            status = "filled"
-
-        order = BrokerOrder(oid, status, filled_qty=filled,
-                            avg_fill_price=price if filled else 0.0)
+        order = simulate_fill(
+            intent, f"{self.name}-{seq}", self.fill_ratio, self.slippage, self.reject_symbols,
+        )
         await db.venue_record_order(
-            oid, self.name, intent.symbol, intent.side, intent.qty, status,
-            filled_qty=filled, avg_fill_price=order.avg_fill_price,
-            signal_price=intent.price, client_order_id=intent.client_order_id,
+            order.broker_order_id, self.name, intent.symbol, intent.side, intent.qty,
+            order.status, filled_qty=order.filled_qty, avg_fill_price=order.avg_fill_price,
+            signal_price=intent.price, reason=order.reason,
+            client_order_id=intent.client_order_id,
         )
-        if filled > 0:
-            await db.venue_apply_fill(self.name, intent.symbol, intent.side, filled, price)
-
-        logger.info(
-            "PAPER-SIM %s %s req=%.4f filled=%.4f @ %.4f (signal %.4f) -> %s",
-            intent.side.upper(), intent.symbol, intent.qty, filled,
-            order.avg_fill_price, intent.price, status,
-        )
+        if order.filled_qty > 0:
+            await db.venue_apply_fill(
+                self.name, intent.symbol, intent.side, order.filled_qty, order.avg_fill_price,
+            )
+        if order.status != "rejected":
+            logger.info(
+                "PAPER-SIM %s %s req=%.4f filled=%.4f @ %.4f (signal %.4f) -> %s",
+                intent.side.upper(), intent.symbol, intent.qty, order.filled_qty,
+                order.avg_fill_price, intent.price, order.status,
+            )
         return order
 
     async def get_order(self, broker_order_id: str) -> BrokerOrder | None:
@@ -322,72 +361,6 @@ def _venue_row_to_order(row: dict | None) -> BrokerOrder | None:
         reason=row["reason"],
         ts=row["updated_at"],
     )
-
-
-class SimulatedPaperBroker(Broker):
-    """A configurable stand-in that models the messy parts of a real venue.
-
-    Exists so the order lifecycle — partial fills, rejections, orders that stay
-    open across ticks — can be exercised before any vendor is chosen. Still not
-    live: `is_live` is False and no money moves.
-
-    `fill_ratio` < 1 produces a partial fill; `reject_symbols` rejects outright.
-    """
-
-    name = "simulated_paper"
-    is_live = False
-
-    def __init__(
-        self,
-        fill_ratio: float = 1.0,
-        reject_symbols: frozenset[str] | set[str] | None = None,
-        slippage: float = 0.0,
-    ) -> None:
-        self.fill_ratio = fill_ratio
-        self.reject_symbols = set(reject_symbols or ())
-        self.slippage = slippage
-        self._orders: dict[str, BrokerOrder] = {}
-        self._by_client: dict[str, str] = {}
-        self._positions: dict[str, dict] = {}
-        self._ids = count(1)
-
-    async def submit(self, intent: OrderIntent) -> BrokerOrder:
-        oid = f"sim-{next(self._ids)}"
-        if intent.client_order_id:
-            self._by_client[intent.client_order_id] = oid
-
-        if intent.symbol in self.reject_symbols:
-            order = BrokerOrder(oid, "rejected", reason="symbol rejected by venue")
-            self._orders[oid] = order
-            return order
-
-        filled = intent.qty * self.fill_ratio
-        # Buys slip up, sells slip down — always against us.
-        direction = 1 if intent.side == "buy" else -1
-        price = intent.price * (1 + direction * self.slippage)
-
-        if filled <= 0:
-            status = "accepted"
-        elif filled < intent.qty:
-            status = "partially_filled"
-        else:
-            status = "filled"
-
-        order = BrokerOrder(oid, status, filled_qty=filled, avg_fill_price=price if filled else 0.0)
-        self._orders[oid] = order
-        if filled > 0:
-            apply_fill(self._positions, intent.symbol, intent.side, filled, price)
-        return order
-
-    async def get_order(self, broker_order_id: str) -> BrokerOrder | None:
-        return self._orders.get(broker_order_id)
-
-    async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder | None:
-        oid = self._by_client.get(client_order_id)
-        return self._orders.get(oid) if oid else None
-
-    async def list_positions(self) -> list[dict]:
-        return [p for p in self._positions.values() if p["qty"] != 0]
 
 
 # ─── Selection ────────────────────────────────────────────────────────────────

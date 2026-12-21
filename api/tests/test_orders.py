@@ -116,6 +116,36 @@ def test_apply_fill_oversell_opens_a_short():
 
 # ─── SimulatedPaperBroker ─────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("side,fill_ratio,slippage,symbol", [
+    ("buy", 1.0, 0.0, "X"),
+    ("buy", 0.5, 0.002, "X"),       # partial, slipped up
+    ("sell", 0.25, 0.002, "X"),     # partial, slipped down
+    ("buy", 0.0, 0.002, "X"),       # accepted, nothing filled
+    ("buy", 1.0, 0.0, "NOPE"),      # rejected by the venue
+])
+def test_the_simulated_venues_agree_on_every_fill(db_path, side, fill_ratio, slippage, symbol):
+    """The in-memory and the SQLite-backed simulator are one fill model; only
+    where they keep their books differs."""
+    from api.broker import PersistentPaperBroker
+
+    def make(cls):
+        return cls(fill_ratio=fill_ratio, slippage=slippage, reject_symbols={"NOPE"})
+
+    intent = OrderIntent(symbol, side, 10.0, 100.0, "r", "s", client_order_id="c1")
+    orders = [asyncio.run(make(cls).submit(intent))
+              for cls in (SimulatedPaperBroker, PersistentPaperBroker)]
+    a, b = ((o.status, o.filled_qty, o.avg_fill_price, o.reason) for o in orders)
+    assert a == b
+
+
+def test_dry_run_fills_like_a_perfect_simulator():
+    intent = OrderIntent("X", "buy", 3.0, 42.0, "r", "s", client_order_id="c1")
+    dry = asyncio.run(DryRunBroker().submit(intent))
+    sim = asyncio.run(SimulatedPaperBroker().submit(intent))
+    assert (dry.status, dry.filled_qty, dry.avg_fill_price) == (sim.status, sim.filled_qty, sim.avg_fill_price)
+    assert dry.broker_order_id == "dry-1"
+
+
 def test_simulated_broker_full_fill():
     b = SimulatedPaperBroker()
     intent = OrderIntent("X", "buy", 10.0, 100.0, "r", "s")
