@@ -359,6 +359,33 @@ def test_soak_compares_fills_with_the_next_bars_open(db_path, data_dir):
     assert nxt["mean"] == pytest.approx((50 - 55) / 55 * 10_000)
 
 
+def _crypto_fill_then_next_bar(data_dir, dataset):
+    from api.tests.test_orders import BUY_CANDLES, write_csv
+
+    write_csv(data_dir / dataset, BUY_CANDLES)
+    item = {"dataset": dataset, "strategy": RSI2, "cash_allocation": 1000.0}
+    asyncio.run(trading.run_tick("p", trading.resolve_items([item]), SimulatedPaperBroker()))
+    with (data_dir / dataset).open("a", newline="") as f:
+        csv.writer(f).writerow(["2024-02-01", 55.0, 55.0, 55.0, 55.0, 1000])
+    return asyncio.run(trading.soak_report("p"))["slippage_bps"]["vs_next_open"]
+
+
+def test_soak_finds_the_next_open_of_a_crypto_fill(db_path, data_dir):
+    """Orders carry the venue symbol, ETH/USD. Looked up as "ETH/USD.csv" the
+    history was never found, so crypto fills never got a next-open sample."""
+    nxt = _crypto_fill_then_next_bar(data_dir, "ETH-USD.csv")
+    assert nxt["samples"] == 1
+    assert nxt["mean"] == pytest.approx((50 - 55) / 55 * 10_000)
+
+
+def test_soak_maps_a_registered_venue_symbol_back_to_its_dataset(db_path, data_dir):
+    from api import assets
+
+    assets.register("XBT.csv", symbol="XBT", asset_class="crypto", venue_symbol="BTC/USD")
+    nxt = _crypto_fill_then_next_bar(data_dir, "XBT.csv")
+    assert nxt["samples"] == 1
+
+
 def test_broker_endpoint_reports_whether_fills_are_simulated(db_path):
     broker_mod.reset_broker()
     from api.main import app

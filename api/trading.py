@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import api.db as db
 from api import risk
-from api.assets import asset_for, round_lot
+from api.assets import asset_for, dataset_for, round_lot
 from zoneinfo import ZoneInfo
 
 from api import options as opt
@@ -780,7 +780,8 @@ def _histories(symbols) -> dict[str, tuple[list[str], list[float]]]:
     """
     out = {}
     for symbol in symbols:
-        path = _data_dir() / f"{symbol}.csv"
+        # Orders carry the venue's symbol (BTC/USD); the bars are in its dataset.
+        path = _data_dir() / dataset_for(symbol)
         try:
             candles = _read_csv_candles(path) if path.is_file() else []
         except Exception:
