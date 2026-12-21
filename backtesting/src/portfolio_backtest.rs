@@ -52,10 +52,11 @@ pub struct RebalanceConfig {
 /// runs the manual weights meanwhile, and switches to the solved weights once
 /// the window is full. [`WeightPolicy::Dynamic`] re-solves at each rebalance
 /// date from a trailing window. Neither ever reads a return from the future.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WeightPolicy {
     /// Use the weights supplied on each [`PortfolioAsset`].
+    #[default]
     Manual,
     /// Solve once, after `warmup` observations, then hold those weights. Any
     /// configured rebalance schedule maintains them thereafter.
@@ -78,11 +79,6 @@ pub enum WeightPolicy {
     },
 }
 
-impl Default for WeightPolicy {
-    fn default() -> Self {
-        WeightPolicy::Manual
-    }
-}
 
 /// The target weights in force from a given date, and why.
 #[derive(Debug, Clone, Serialize)]
@@ -213,7 +209,7 @@ pub fn run_portfolio_with_policy(
         .fold(TRADING_DAYS, f64::max);
 
     let mut asset_results: Vec<AssetResult> = Vec::with_capacity(assets.len());
-    for (asset, w) in assets.into_iter().zip(normalized.into_iter()) {
+    for (asset, w) in assets.into_iter().zip(normalized) {
         let allocated_cash = initial_cash * w;
         let portfolio = Portfolio::new(allocated_cash, asset.symbol.clone())
             .with_costs(costs.clone())
@@ -555,7 +551,7 @@ mod tests {
     /// stream is the price return stream.
     fn buy_and_hold(n: usize) -> Box<dyn Strategy> {
         let signals = std::iter::once(Signal::Buy)
-            .chain(std::iter::repeat(Signal::Hold).take(n - 1))
+            .chain(std::iter::repeat_n(Signal::Hold, n - 1))
             .collect();
         Box::new(ScriptedStrategy::new(signals))
     }
@@ -702,10 +698,10 @@ mod tests {
 
         // Buy on bar 1 so NAV tracks price → non-zero returns → non-zero covariance.
         let sig_a: Vec<Signal> = std::iter::once(Signal::Buy)
-            .chain(std::iter::repeat(Signal::Hold).take(n - 1))
+            .chain(std::iter::repeat_n(Signal::Hold, n - 1))
             .collect();
         let sig_b: Vec<Signal> = std::iter::once(Signal::Buy)
-            .chain(std::iter::repeat(Signal::Hold).take(n - 1))
+            .chain(std::iter::repeat_n(Signal::Hold, n - 1))
             .collect();
 
         let assets = vec![

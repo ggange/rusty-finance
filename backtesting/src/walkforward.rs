@@ -95,6 +95,7 @@ pub struct WalkForwardResult {
 /// # Errors
 /// Returns a descriptive `String` on invalid inputs (too few candles, invalid
 /// metric name, etc.) so the Python caller can raise a `PyValueError`.
+#[allow(clippy::too_many_arguments)] // the engine entry point the bindings forward to
 pub fn run_walk_forward(
     candles: &[Candle],
     strategy_grid: &[Value],
@@ -324,6 +325,7 @@ fn select_best(candidates: &[(f64, usize)]) -> (usize, usize) {
 /// train slice is. That is realistic — it is what a live system would hold on
 /// that date — but it means a test fold can book the exit of a trade whose entry
 /// was decided on train data.
+#[allow(clippy::too_many_arguments)]
 fn run_test_warm_started(
     spec_val: &Value,
     fold: &[Candle],

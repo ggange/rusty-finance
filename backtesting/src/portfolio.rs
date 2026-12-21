@@ -319,6 +319,8 @@ impl Portfolio {
     /// * **Shorts** credit the sale proceeds to cash; NAV stays
     ///   `cash + qty × price`. No borrow fee or margin interest is modelled, and
     ///   |target| ≤ 1 keeps gross exposure at most 1× NAV.
+    // `!(x > 0.0)` rather than `x <= 0.0`: the negation also rejects NaN.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     pub fn execute_target(&mut self, target: f64, price: f64, band: f64, date: NaiveDate) {
         if !(price > 0.0) || !target.is_finite() { return; }
         let mut target = target.clamp(-1.0, 1.0);

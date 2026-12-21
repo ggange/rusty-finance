@@ -154,6 +154,8 @@ impl BootstrapConfig {
         self.mean_block.unwrap_or(auto).clamp(1.0, upper.max(1.0))
     }
 
+    // `!(x > 0.0)` rather than `x <= 0.0`: the negation also rejects NaN.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     fn validate(&self) -> Result<(), String> {
         if self.resamples == 0 {
             return Err("resamples must be > 0".to_string());
@@ -161,10 +163,10 @@ impl BootstrapConfig {
         if !(self.confidence > 0.0 && self.confidence < 1.0) {
             return Err(format!("confidence must be in (0, 1), got {}", self.confidence));
         }
-        if let Some(b) = self.mean_block {
-            if !(b >= 1.0) {
-                return Err(format!("mean_block must be >= 1.0, got {b}"));
-            }
+        if let Some(b) = self.mean_block
+            && !(b >= 1.0)
+        {
+            return Err(format!("mean_block must be >= 1.0, got {b}"));
         }
         Ok(())
     }
@@ -606,7 +608,7 @@ mod tests {
         for w in idx.windows(2) {
             assert_eq!(w[1], (w[0] + 1) % n, "block must advance modulo n");
         }
-        assert!(idx.iter().any(|&i| i == 0), "a wrapping walk of length n visits 0");
+        assert!(idx.contains(&0), "a wrapping walk of length n visits 0");
     }
 
     // ─── The property that justifies the module ──────────────────────────────
@@ -805,7 +807,7 @@ mod tests {
 
     #[test]
     fn a_curve_too_short_to_resample_is_rejected() {
-        let c = curve_from(&vec![0.01; 3]);
+        let c = curve_from(&[0.01; 3]);
         let err = bootstrap_curve(&c, &BootstrapConfig::default()).unwrap_err();
         assert!(err.contains("at least 8"), "error should name the minimum: {err}");
     }

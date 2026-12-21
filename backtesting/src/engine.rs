@@ -11,7 +11,7 @@ use crate::metrics::{Benchmark, Metrics};
 /// fills at the open of bar N+1, matching what a live system would do.
 /// A signal generated on the **final bar** under `NextOpen` has no next bar
 /// and is therefore **not filled**.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum FillTiming {
     /// Fill at the same bar's close that generated the signal. Preserves
@@ -19,11 +19,8 @@ pub enum FillTiming {
     Close,
     /// Fill at the next bar's open. Realistic default. A signal on the last
     /// bar is dropped (no next bar exists to fill against).
+    #[default]
     NextOpen,
-}
-
-impl Default for FillTiming {
-    fn default() -> Self { FillTiming::NextOpen }
 }
 
 /// The complete output of a backtest run.

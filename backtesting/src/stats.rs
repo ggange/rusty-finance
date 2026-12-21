@@ -77,10 +77,12 @@ pub(crate) fn normal_cdf(z: f64) -> f64 {
 /// [`crate::deflated`] evaluates Φ⁻¹(1 − 1/N), which is `-inf`… `+inf` at
 /// `N == 1`, and that is a real degeneracy rather than something to clamp away.
 pub(crate) fn normal_quantile(p: f64) -> f64 {
-    if p.is_nan() || p < 0.0 || p > 1.0 { return f64::NAN; }
+    if p.is_nan() || !(0.0..=1.0).contains(&p) { return f64::NAN; }
     if p == 0.0 { return f64::NEG_INFINITY; }
     if p == 1.0 { return f64::INFINITY; }
 
+    // Acklam's published coefficients, kept digit for digit as printed.
+    #[allow(clippy::excessive_precision)]
     const A: [f64; 6] = [
         -3.969_683_028_665_376E1, 2.209_460_984_245_205E2, -2.759_285_104_469_687E2,
         1.383_577_518_672_690E2, -3.066_479_806_614_716E1, 2.506_628_277_459_239E0,
@@ -386,8 +388,8 @@ mod tests {
         // ~1e-36 rather than 0. Callers need `== 0.0` to be a usable test for "no
         // spread", and standardised moments would otherwise amplify the dust into
         // a skewness of 1.0.
-        assert_eq!(population_std_dev(&vec![0.02; 10]), 0.0);
-        assert_eq!(population_std_dev(&vec![1.4; 400]), 0.0);
+        assert_eq!(population_std_dev(&[0.02; 10]), 0.0);
+        assert_eq!(population_std_dev(&[1.4; 400]), 0.0);
         assert_eq!(population_std_dev(&[]), 0.0);
         // A real spread survives, twelve orders of magnitude above the threshold.
         assert!((population_std_dev(&[0.01, -0.01]) - 0.01).abs() < 1e-17);

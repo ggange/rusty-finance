@@ -166,13 +166,13 @@ mod tests {
     fn sell_signal_when_rsi_above_70() {
         // period=4 needs 4 changes → 5 bars. All gains → avg_loss = 0 → RSI 100.
         let s = signals(4, &[100.0, 110.0, 120.0, 130.0, 140.0]);
-        assert!(s.iter().any(|sig| *sig == Signal::Sell), "expected at least one Sell");
+        assert!(s.contains(&Signal::Sell), "expected at least one Sell");
     }
 
     #[test]
     fn buy_signal_when_rsi_below_30() {
         let s = signals(4, &[100.0, 90.0, 80.0, 70.0, 60.0]);
-        assert!(s.iter().any(|sig| *sig == Signal::Buy), "expected at least one Buy");
+        assert!(s.contains(&Signal::Buy), "expected at least one Buy");
     }
 
     #[test]
