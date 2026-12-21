@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use crate::strategy::{Signal, Strategy};
+use crate::strategy::{mean as sma, Signal, Strategy};
 use crate::data::Candle;
 
 /// MACD (Moving Average Convergence Divergence) crossover strategy.
@@ -119,11 +119,6 @@ impl Strategy for MACD {
         self.prev_above = Some(above);
         sig
     }
-}
-
-fn sma(prices: impl ExactSizeIterator<Item = f64>) -> f64 {
-    let n = prices.len();
-    prices.sum::<f64>() / n as f64
 }
 
 #[cfg(test)]

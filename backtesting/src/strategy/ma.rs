@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use crate::strategy::{Signal, Strategy};
+use crate::strategy::{mean as sma, Signal, Strategy};
 use crate::data::Candle;
 
 /// Selects the moving average algorithm used by [`MovingAverageCrossover`].
@@ -112,11 +112,6 @@ impl Strategy for MovingAverageCrossover {
             _ => Signal::Hold,
         }
     }
-}
-
-fn sma(prices: impl ExactSizeIterator<Item = f64>) -> f64 {
-    let n = prices.len();
-    prices.sum::<f64>() / n as f64
 }
 
 fn wma(prices: impl Iterator<Item = f64>) -> f64 {

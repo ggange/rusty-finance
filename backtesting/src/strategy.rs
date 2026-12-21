@@ -34,6 +34,16 @@ impl Strategy for Box<dyn Strategy> {
     }
 }
 
+/// Arithmetic mean of a window, summed left to right in the order given.
+///
+/// The one averaging helper the built-in strategies share. Summation order is
+/// part of the result's bits, and the snapshot test pins those, so callers pass
+/// their window oldest first, exactly as they hold it.
+pub(crate) fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
+    let n = values.len();
+    values.sum::<f64>() / n as f64
+}
+
 /// The action a strategy recommends for the current bar.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Signal {
