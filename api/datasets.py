@@ -1,6 +1,7 @@
 import csv
 import json
 import os
+import threading
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -37,27 +38,51 @@ def _read_csv_candles(path: Path) -> list[dict]:
         return out
 
 
+# Catalog metadata per file, keyed by path and valid while (mtime, size) hold.
+# Listing used to parse every CSV in full on every call for three facts about
+# it. Writers replace files atomically (`marketdata.write_csv`), so a rewrite
+# always changes the stat. A file that failed to parse is cached as None, until
+# it changes too.
+_catalog_cache: dict[Path, tuple[tuple[int, int], dict | None]] = {}
+_catalog_lock = threading.Lock()  # the route is sync: FastAPI runs it in threads
+
+
+def _catalog_entry(path: Path) -> dict | None:
+    """Metadata for one CSV, or None if it is unreadable or empty."""
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    with _catalog_lock:
+        cached = _catalog_cache.get(path)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        candles = _read_csv_candles(path)
+    except Exception:
+        candles = []
+    entry = {
+        "name": path.name,
+        "symbol": path.stem,
+        "rows": len(candles),
+        "start": candles[0]["date"],
+        "end": candles[-1]["date"],
+    } if candles else None
+    with _catalog_lock:
+        _catalog_cache[path] = (stamp, entry)
+    return entry
+
+
 def list_datasets() -> list[dict]:
-    """Enumerate available CSV datasets with light metadata. Missing dir → []."""
+    """Enumerate available CSV datasets with light metadata. Missing dir → [].
+
+    Each CSV is parsed only when it changed since the last listing."""
     data_dir = _data_dir()
     if not data_dir.is_dir():
         return []
-    datasets = []
-    for path in sorted(data_dir.glob("*.csv")):
-        try:
-            candles = _read_csv_candles(path)
-        except Exception:
-            continue
-        if not candles:
-            continue
-        datasets.append({
-            "name": path.name,
-            "symbol": path.stem,
-            "rows": len(candles),
-            "start": candles[0]["date"],
-            "end": candles[-1]["date"],
-        })
-    return datasets
+    entries = (_catalog_entry(path) for path in sorted(data_dir.glob("*.csv")))
+    return [dict(e) for e in entries if e is not None]  # copies: callers can't edit the cache
 
 
 def load_dataset(name: str) -> list[dict]:
