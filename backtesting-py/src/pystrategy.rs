@@ -108,10 +108,21 @@ impl Ctx {
                     ))
                 })?;
             let obj = resolver.bind(py).call1((key.as_str(), params_json))?;
-            let band = obj
-                .getattr("rebalance_band")
-                .and_then(|b| b.extract::<f64>())
-                .unwrap_or(0.0);
+            // No attribute means no band. One that is set must be a usable
+            // fraction: silently treating "0.05" or NaN as 0 would turn the
+            // band off without a word.
+            let band = match obj.getattr_opt("rebalance_band")? {
+                None => 0.0,
+                Some(b) => match b.extract::<f64>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => v,
+                    _ => {
+                        return Err(StrategyError::new_err(format!(
+                            "{key}: rebalance_band must be a fraction >= 0, got {}",
+                            b.repr().map(|r| r.to_string()).unwrap_or_else(|_| "?".into())
+                        )));
+                    }
+                },
+            };
             let obj = obj.unbind();
             if let Some(kept) = &self.kept {
                 kept.borrow_mut().push(obj.clone_ref(py));
