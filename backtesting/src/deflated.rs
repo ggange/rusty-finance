@@ -160,6 +160,8 @@ pub struct SelectionCorrection {
 ///
 /// A failure means no correction is reported. It is never a reason for a sweep to
 /// fail — the deflation is an enrichment, exactly as a bootstrap interval is.
+// `!(x > 0.0)` rather than `x <= 0.0`: the negation also rejects NaN.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn deflate(
     trials: &[Trial<'_>],
     cfg: &DeflationConfig,

@@ -23,6 +23,19 @@ def test_yfinance_style_crypto_names_are_recognized(data_dir):
     assert (a.symbol, a.asset_class, a.venue_symbol) == ("BTC-USD", "crypto", "BTC/USD")
 
 
+def test_a_venue_symbol_maps_back_to_its_dataset(data_dir):
+    assert assets.dataset_for("AAPL") == "AAPL.csv"
+    assert assets.dataset_for("BTC/USD") == "BTC-USD.csv"
+    # The inverse of asset_for for every guessed name.
+    for name in ("AAPL.csv", "BTC-USD.csv"):
+        assert assets.dataset_for(assets.asset_for(name).venue_symbol) == name
+
+
+def test_a_registered_venue_symbol_maps_back_to_its_registered_dataset(data_dir):
+    assets.register("XBT.csv", symbol="XBT", asset_class="crypto", venue_symbol="BTC/USD")
+    assert assets.dataset_for("BTC/USD") == "XBT.csv"
+
+
 def test_the_registry_file_overrides_the_guess(data_dir):
     (data_dir / "_assets.json").write_text(json.dumps(
         {"ETHUSD.csv": {"symbol": "ETHUSD", "asset_class": "crypto", "venue_symbol": "ETH/USD"}}

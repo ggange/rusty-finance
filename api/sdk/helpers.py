@@ -72,12 +72,14 @@ def _candles(data: Data) -> tuple[list[dict], Optional[str]]:
     """(candles, dataset name or None)."""
     if isinstance(data, list):
         return data, None
+    from api import marketdata
     from api.datasets import load_dataset
-    from api.marketdata import read_csv
 
     p = Path(data)
     if p.suffix == ".csv" and p.parent != Path(".") and p.exists():
-        return read_csv(p), p.name
+        # Strict: a broken file of the author's is an error naming the line,
+        # not a silently empty backtest.
+        return marketdata.parse_csv(p), p.name
     return load_dataset(str(data)), str(data)
 
 

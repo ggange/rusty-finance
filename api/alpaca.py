@@ -102,6 +102,36 @@ def _error_from(resp: httpx.Response) -> AlpacaError:
     return cls(resp.status_code, message[:500])
 
 
+# ─── Retry policy (shared by the async and sync clients) ──────────────────────
+#
+# One retry, for idempotent reads only, on a server or transport error. Never
+# for a POST or DELETE: a retried order is a duplicate order, so an unknown
+# outcome is left to the write-ahead row and client_order_id instead.
+
+
+def _attempts(method: str) -> int:
+    return 2 if method == "GET" else 1
+
+
+def _unreachable(e: httpx.TransportError) -> AlpacaUnavailable:
+    return AlpacaUnavailable(0, type(e).__name__)
+
+
+def _retryable(resp: httpx.Response) -> bool:
+    return resp.status_code >= 500
+
+
+def _decode(resp: httpx.Response, method: str, path: str, allow_404: bool) -> Any:
+    """The response body, None for an allowed 404, or the error it carries."""
+    if resp.status_code == 404 and allow_404:
+        return None
+    if resp.status_code >= 400:
+        err = _error_from(resp)
+        logger.warning("alpaca %s %s → %s", method, path, err)
+        raise err
+    return resp.json() if resp.content else None
+
+
 # ─── Async trading client ─────────────────────────────────────────────────────
 
 
@@ -121,24 +151,18 @@ class AlpacaClient:
 
     async def _request(self, method: str, path: str, *, params: dict | None = None,
                        json: Any = None, allow_404: bool = False, data: bool = False) -> Any:
-        attempts = 2 if method == "GET" else 1  # never retry a POST or DELETE
-        for attempt in range(attempts):
+        http = self._data if data else self._http
+        attempts = _attempts(method)
+        for attempt in range(1, attempts + 1):
             try:
-                http = self._data if data else self._http
                 resp = await http.request(method, path, params=params, json=json)
             except httpx.TransportError as e:
-                if attempt + 1 < attempts:
+                if attempt < attempts:
                     continue
-                raise AlpacaUnavailable(0, type(e).__name__) from None
-            if resp.status_code >= 500 and attempt + 1 < attempts:
+                raise _unreachable(e) from None
+            if _retryable(resp) and attempt < attempts:
                 continue
-            if resp.status_code == 404 and allow_404:
-                return None
-            if resp.status_code >= 400:
-                err = _error_from(resp)
-                logger.warning("alpaca %s %s → %s", method, path, err)
-                raise err
-            return resp.json() if resp.content else None
+            return _decode(resp, method, path, allow_404)
         raise AssertionError("unreachable")
 
     async def account(self) -> dict:
@@ -367,18 +391,17 @@ class AlpacaDataProvider:
         return cls(Credentials.from_env(), feed=feed)
 
     def _get(self, path: str, params: dict) -> dict:
-        for attempt in range(2):
+        attempts = _attempts("GET")
+        for attempt in range(1, attempts + 1):
             try:
                 resp = self._http.get(path, params=params)
             except httpx.TransportError as e:
-                if attempt == 0:
+                if attempt < attempts:
                     continue
-                raise AlpacaUnavailable(0, type(e).__name__) from None
-            if resp.status_code >= 500 and attempt == 0:
+                raise _unreachable(e) from None
+            if _retryable(resp) and attempt < attempts:
                 continue
-            if resp.status_code >= 400:
-                raise _error_from(resp)
-            return resp.json()
+            return _decode(resp, "GET", path, allow_404=False)
         raise AssertionError("unreachable")
 
     def _paginate(self, path: str, params: dict, pick: Callable[[dict], list]) -> list[dict]:

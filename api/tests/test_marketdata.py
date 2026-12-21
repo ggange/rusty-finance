@@ -46,6 +46,27 @@ def test_read_csv_of_missing_or_garbage_file_is_empty(tmp_path):
     assert md.read_csv(tmp_path / "bad.csv") == []
 
 
+def test_one_parser_reads_lowercase_headers_and_a_missing_volume(tmp_path):
+    """Two readers used to disagree: the catalog's accepted lowercase headers,
+    the refresh's returned [] for them — and so re-fetched the whole history."""
+    path = tmp_path / "low.csv"
+    path.write_text("date,open,high,low,close\n2024-01-02,1,2,0.5,1.5\n")
+    expected = [{"date": "2024-01-02", "open": 1.0, "high": 2.0, "low": 0.5,
+                 "close": 1.5, "volume": 0}]
+    assert md.parse_csv(path) == expected
+    assert md.read_csv(path) == expected
+
+
+def test_the_strict_parser_names_the_file_and_line_of_a_bad_row(tmp_path):
+    path = tmp_path / "bad.csv"
+    path.write_text("Date,Open,High,Low,Close,Volume\n"
+                    "2024-01-02,1,1,1,1,10\n"
+                    "2024-01-03,1,,1,1,10\n")
+    with pytest.raises(ValueError, match=r"bad\.csv line 3: missing High"):
+        md.parse_csv(path)
+    assert md.read_csv(path) == []  # the lenient reader still degrades to empty
+
+
 def test_merge_dedupes_with_the_new_bar_winning_and_sorts():
     old = [bar("2024-01-02", 10), bar("2024-01-03", 11)]
     new = [bar("2024-01-04", 12), bar("2024-01-03", 11.5)]
@@ -147,6 +168,60 @@ def test_failed_refetch_keeps_the_old_history(tmp_path):
 
 
 # ─── Provider selection ───────────────────────────────────────────────────────
+
+# ─── Bars still forming ───────────────────────────────────────────────────────
+
+def _at(iso: str):
+    from datetime import datetime
+
+    return datetime.fromisoformat(iso)
+
+
+def test_crypto_bar_of_the_current_utc_day_is_not_stored(tmp_path):
+    """The crypto job runs at 00:05 UTC, when the provider already has a bar
+    for the new day holding five minutes of trading. Stored, the strategy
+    decides on it as if it were a settled daily close."""
+    history = [bar("2026-01-01", 100), bar("2026-01-02", 101), bar("2026-01-03", 101.2)]
+    res = md.fetch_incremental("BTC-USD", tmp_path, FakeProvider(history),
+                               now=_at("2026-01-03T00:05:00+00:00"))
+    assert res["status"] == "ok"
+    assert md.read_csv(tmp_path / "BTC-USD.csv")[-1]["date"] == "2026-01-02"
+
+
+def test_a_skipped_forming_bar_does_not_force_a_refetch_the_next_day(tmp_path):
+    """A stored partial bar no longer matched the settled one a day later, so
+    every crypto refresh threw away and refetched the whole history."""
+    day1 = [bar("2026-01-01", 100), bar("2026-01-02", 101), bar("2026-01-03", 101.2)]
+    md.fetch_incremental("BTC-USD", tmp_path, FakeProvider(day1),
+                         now=_at("2026-01-03T00:05:00+00:00"))
+    day2 = day1[:2] + [bar("2026-01-03", 104), bar("2026-01-04", 104.1)]
+    res = md.fetch_incremental("BTC-USD", tmp_path, FakeProvider(day2),
+                               now=_at("2026-01-04T00:05:00+00:00"))
+    assert res["status"] == "ok"
+    assert [b["date"] for b in md.read_csv(tmp_path / "BTC-USD.csv")][-2:] == [
+        "2026-01-02", "2026-01-03",
+    ]
+    assert md.read_csv(tmp_path / "BTC-USD.csv")[-1]["close"] == 104
+
+
+def test_equity_bar_of_today_is_kept_only_after_the_new_york_close(tmp_path):
+    history = [bar("2026-03-02", 10), bar("2026-03-03", 11)]
+    midday = md.fetch_incremental("AAA", tmp_path, FakeProvider(history),
+                                  now=_at("2026-03-03T12:00:00-05:00"))
+    assert midday["end"] == "2026-03-02"
+
+    after = md.fetch_incremental("AAA", tmp_path, FakeProvider(history),
+                                 now=_at("2026-03-03T16:30:00-05:00"))
+    assert after["end"] == "2026-03-03"
+
+
+def test_an_explicit_range_fetch_also_skips_the_forming_bar(tmp_path):
+    history = [bar("2026-03-02", 10), bar("2026-03-03", 11)]
+    res = md.fetch_range("AAA", tmp_path, "2026-03-01", None, FakeProvider(history),
+                         now=_at("2026-03-03T12:00:00-05:00"))
+    assert res["end"] == "2026-03-02"
+    assert md.read_csv(tmp_path / "AAA.csv")[-1]["date"] == "2026-03-02"
+
 
 def test_default_provider_is_yfinance(monkeypatch):
     monkeypatch.delenv("RUSTY_FINANCE_DATA_PROVIDER", raising=False)

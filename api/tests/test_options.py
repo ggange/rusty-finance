@@ -110,6 +110,22 @@ def test_a_contract_near_expiry_is_rolled():
     assert "roll" in close.reason
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_held_calls_collapse_into_the_furthest_dated(reverse):
+    # A roll whose close expired unfilled leaves the old and the new call held.
+    # The target is one position: keep the later expiry, resize it, close the rest.
+    old = {"symbol": "AAPL270115C00210000", "qty": 2.0, "avg_price": 2.0}   # 28 DTE
+    new = {"symbol": "AAPL270219C00210000", "qty": 3.0, "avg_price": 4.0}   # 63 DTE
+    held = [new, old] if reverse else [old, new]
+    orders = plan(0.5, held)
+    # 0.5 × 1,000 / (4.2 × 100) → 1 contract wanted of the kept call.
+    assert [(o.symbol, o.side, o.qty) for o in orders] == [
+        ("AAPL270115C00210000", "sell", 2.0),
+        ("AAPL270219C00210000", "sell", 2.0),
+    ]
+    assert "AAPL270219C00210000" in orders[0].reason
+
+
 def test_no_target_means_no_orders():
     assert plan(None, [HELD_CALL]) == []
 
@@ -221,6 +237,36 @@ def test_closing_options_realizes_pnl_with_the_multiplier(env, monkeypatch, tmp_
     [o] = r["orders"]
     assert o["side"] == "sell"
     assert o["realized_pnl"] == pytest.approx((3.1 - 2.1) * 2 * 100)
+
+
+def test_a_working_option_order_blocks_the_next_options_tick(env, monkeypatch):
+    """A limit at mid can sit unfilled all day. Until the venue finishes with
+    it, a second tick must not buy the same calls again: open orders on any of
+    the underlying's contracts block the options item."""
+    from api import trading
+    from api.broker import BrokerOrder
+
+    monkeypatch.setattr(trading, "_today", lambda: TODAY)
+    venue = OptionsVenue(CHAIN)
+
+    async def accept_only(intent):
+        order = BrokerOrder(f"lmt-{intent.client_order_id}", "accepted")
+        venue._orders[order.broker_order_id] = order
+        return order
+
+    venue.submit = accept_only
+    tick(venue, [options_item()])
+    r = tick(venue, [options_item()])["results"][0]
+
+    assert r["orders"] == []
+    assert "still working" in r["skipped"]
+    assert len(asyncio.run(db_open_orders())) == 1
+
+
+async def db_open_orders():
+    import api.db as db
+
+    return await db.list_open_orders("p")
 
 
 def test_options_need_a_venue_that_prices_them(env):

@@ -52,7 +52,9 @@ fn costs() -> ExecutionCosts {
 }
 
 /// (label, constructor) for every built-in strategy, at representative params.
-fn builtins() -> Vec<(&'static str, Box<dyn Fn() -> Box<dyn Strategy>>)> {
+type StrategyFactory = Box<dyn Fn() -> Box<dyn Strategy>>;
+
+fn builtins() -> Vec<(&'static str, StrategyFactory)> {
     vec![
         ("ma_ema_10_30", Box::new(|| Box::new(MovingAverageCrossover::new(MAType::EMA, 10, 30)) as Box<dyn Strategy>)),
         ("ma_sma_20_50", Box::new(|| Box::new(MovingAverageCrossover::new(MAType::SMA, 20, 50)) as Box<dyn Strategy>)),

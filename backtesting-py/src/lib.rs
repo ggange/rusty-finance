@@ -152,6 +152,7 @@ fn parse_fill_timing(s: &str) -> PyResult<FillTiming> {
 /// Returns a JSON string with `equity_curve`, `trades`, `metrics`, `benchmark`.
 #[pyfunction]
 #[pyo3(signature = (strategy_json, candles_json, initial_cash=10_000.0, commission=0.0, slippage_pct=0.0, fill_timing="next_open", uncertainty_json=None, asset_class="equity"))]
+#[allow(clippy::too_many_arguments)] // mirrors the Python signature, one argument per keyword
 fn run(
     py: Python<'_>,
     strategy_json: &str,
@@ -166,6 +167,7 @@ fn run(
     py.detach(|| run_impl(strategy_json, candles_json, initial_cash, commission, slippage_pct, fill_timing, uncertainty_json, asset_class))
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors the Python signature, one argument per keyword
 fn run_impl(
     strategy_json: &str,
     candles_json: &str,
@@ -302,10 +304,10 @@ fn optimize_weights_impl(returns_json: &str, config_json: &str) -> PyResult<Stri
     if !(0.0..=1.0).contains(&config.shrinkage) {
         return Err(PyValueError::new_err("shrinkage must be between 0 and 1"));
     }
-    if let Some(cap) = config.max_weight {
-        if cap <= 0.0 || cap > 1.0 {
-            return Err(PyValueError::new_err("max_weight must be in (0, 1]"));
-        }
+    if let Some(cap) = config.max_weight
+        && (cap <= 0.0 || cap > 1.0)
+    {
+        return Err(PyValueError::new_err("max_weight must be in (0, 1]"));
     }
     to_json(optimize_weights_core(&returns, &config))
 }
@@ -326,6 +328,7 @@ fn optimize_weights_impl(returns_json: &str, config_json: &str) -> PyResult<Stri
 /// free, which is precisely what `selection` corrects.
 #[pyfunction]
 #[pyo3(signature = (strategy_grid_json, candles_json, initial_cash=10_000.0, commission=0.0, slippage_pct=0.0, fill_timing="next_open", deflation_json=None, asset_class="equity"))]
+#[allow(clippy::too_many_arguments)] // mirrors the Python signature, one argument per keyword
 fn run_sweep(
     py: Python<'_>,
     strategy_grid_json: &str,
@@ -340,6 +343,7 @@ fn run_sweep(
     py.detach(|| run_sweep_impl(strategy_grid_json, candles_json, initial_cash, commission, slippage_pct, fill_timing, deflation_json, asset_class))
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors the Python signature, one argument per keyword
 fn run_sweep_impl(
     strategy_grid_json: &str,
     candles_json: &str,
@@ -429,6 +433,7 @@ fn run_sweep_impl(
 /// Returns a JSON string `{ "folds": [...] }`.
 #[pyfunction]
 #[pyo3(signature = (strategy_grid_json, candles_json, n_windows=5, train_frac=0.7, metric="sharpe_ratio", initial_cash=10_000.0, commission=0.0, slippage_pct=0.0, fill_timing="next_open", uncertainty_json=None, asset_class="equity"))]
+#[allow(clippy::too_many_arguments)] // mirrors the Python signature, one argument per keyword
 fn run_walk_forward(
     py: Python<'_>,
     strategy_grid_json: &str,
@@ -446,6 +451,7 @@ fn run_walk_forward(
     py.detach(|| run_walk_forward_impl(strategy_grid_json, candles_json, n_windows, train_frac, metric, initial_cash, commission, slippage_pct, fill_timing, uncertainty_json, asset_class))
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors the Python signature, one argument per keyword
 fn run_walk_forward_impl(
     strategy_grid_json: &str,
     candles_json: &str,
@@ -476,7 +482,7 @@ fn run_walk_forward_impl(
         &bootstrap, &rules, &factory,
     );
     ctx.check()?;
-    let result = result.map_err(|e| PyValueError::new_err(e))?;
+    let result = result.map_err(PyValueError::new_err)?;
     to_json(result)
 }
 

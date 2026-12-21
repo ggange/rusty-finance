@@ -438,7 +438,7 @@ def _require_engine() -> None:
     if not _ENGINE_AVAILABLE:
         raise HTTPException(
             status_code=503,
-            detail="backtesting_py not installed — run: cd backtesting-py && maturin develop",
+            detail="backtesting_py not installed — run: cd backtesting-py && maturin develop --release",
         )
 
 
@@ -601,9 +601,11 @@ async def portfolio(req: PortfolioRequest):
     weighted buy-and-hold benchmark, and a per-asset breakdown.
     """
     _require_engine()
+    # Building the envelope reads every dataset-sourced asset's CSV.
+    envelope = await run_in_threadpool(_portfolio_json, req)
     raw = await run_in_threadpool(
         bt.run_portfolio,
-        _portfolio_json(req),
+        envelope,
         req.initial_cash,
         req.commission,
         req.slippage_pct,
@@ -612,7 +614,7 @@ async def portfolio(req: PortfolioRequest):
     )
     result = json.loads(raw)
     if req.benchmark_symbol:
-        bench_candles = _load_dataset(req.benchmark_symbol)
+        bench_candles = await run_in_threadpool(_load_dataset, req.benchmark_symbol)
         result["external_benchmark_curve"] = _compute_bah_curve(bench_candles, req.initial_cash)
     run_id = await db.save_run("portfolio", req.model_dump(mode="json"), result)
     result["run_id"] = run_id
@@ -791,7 +793,7 @@ async def sweep(req: SweepRequest):
     _require_engine()
     asset_class = asset_registry.asset_for(req.dataset).asset_class
     _check_asset_class(req.strategy_type, asset_class)
-    candles = _load_dataset(req.dataset)
+    candles = await run_in_threadpool(_load_dataset, req.dataset)
     grid = _expand_param_grid(req.strategy_type, req.param_ranges)
     if not grid:
         raise HTTPException(status_code=422, detail="No valid parameter combinations in the given ranges")
@@ -861,7 +863,7 @@ async def walkforward(req: WalkForwardRequest):
     _require_engine()
     asset_class = asset_registry.asset_for(req.dataset).asset_class
     _check_asset_class(req.strategy_type, asset_class)
-    candles = _load_dataset(req.dataset)
+    candles = await run_in_threadpool(_load_dataset, req.dataset)
     grid = _expand_param_grid(req.strategy_type, req.param_ranges)
     if not grid:
         raise HTTPException(status_code=422, detail="No valid parameter combinations in the given ranges")
@@ -1007,10 +1009,22 @@ async def trade_tick(req: TradeTickRequest):
             )
         items = stored["items"]
 
-    return await trading.run_tick(req.plan_id, trading.resolve_items(items), get_broker())
+    resolved = await run_in_threadpool(trading.resolve_items, items)
+    return await trading.run_tick(req.plan_id, resolved, get_broker())
 
 
 # ─── Trading plans (what the scheduler runs) ──────────────────────────────────
+
+def _validate_plan_items(items: list[TradePlanItem]) -> None:
+    """Raise for an item whose dataset is missing or can't carry its options leg.
+    Reads every dataset: run it off the event loop."""
+    for item in items:
+        _load_dataset(item.dataset)
+        if item.options and asset_registry.asset_for(item.dataset).asset_class != "equity":
+            raise HTTPException(
+                status_code=422, detail=f"{item.dataset}: options legs are for equities only"
+            )
+
 
 @app.post("/trade/plans")
 async def create_trade_plan(req: TradePlanRequest):
@@ -1020,12 +1034,7 @@ async def create_trade_plan(req: TradePlanRequest):
     that doesn't exist — the scheduler runs unattended and shouldn't discover
     that at 16:30.
     """
-    for item in req.items:
-        _load_dataset(item.dataset)
-        if item.options and asset_registry.asset_for(item.dataset).asset_class != "equity":
-            raise HTTPException(
-                status_code=422, detail=f"{item.dataset}: options legs are for equities only"
-            )
+    await run_in_threadpool(_validate_plan_items, req.items)
     return await db.upsert_plan(req.plan_id, _plan_items_to_dicts(req.items), req.enabled)
 
 
@@ -1118,13 +1127,20 @@ async def set_trade_killswitch(req: KillSwitchRequest):
     new submissions alone is not a halt: a market order queued after the close
     would otherwise still fill at the next open. The switch is stored *first*,
     so a cancel call that fails still leaves the system halted.
+
+    The cancel waits for any tick in flight. That tick re-reads the switch
+    before each order, so it places nothing new once the switch is stored, but
+    an order it was already submitting would land after an immediate cancel
+    and stay working at the venue.
     """
+    from api import trading
     from api.broker import get_broker
 
     state = await db.set_kill_switch(req.engaged, req.reason)
     canceled: list[str] = []
     if req.engaged:
-        canceled = await get_broker().cancel_open_orders()
+        async with trading.tick_lock():
+            canceled = await get_broker().cancel_open_orders()
     return {**state, "canceled_orders": canceled}
 
 

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use crate::strategy::{Signal, Strategy};
+use crate::strategy::{mean as sma, Signal, Strategy};
 use crate::data::Candle;
 
 /// MACD (Moving Average Convergence Divergence) crossover strategy.
@@ -58,11 +58,11 @@ impl Strategy for MACD {
             return Signal::Hold;
         }
 
-        // Update or seed the fast and slow EMAs
-        let prices_vec: Vec<f64> = self.prices.iter().copied().collect();
+        // Update or seed the fast and slow EMAs. The window is only read to
+        // seed them, straight from the deque: no per-bar copy.
         let fast_ema = match self.fast_ema {
             None => {
-                let seed = sma(&prices_vec[self.slow_period - self.fast_period..]);
+                let seed = sma(self.prices.iter().copied().skip(self.slow_period - self.fast_period));
                 self.fast_ema = Some(seed);
                 seed
             }
@@ -75,7 +75,7 @@ impl Strategy for MACD {
         };
         let slow_ema = match self.slow_ema {
             None => {
-                let seed = sma(&prices_vec);
+                let seed = sma(self.prices.iter().copied());
                 self.slow_ema = Some(seed);
                 seed
             }
@@ -95,8 +95,7 @@ impl Strategy for MACD {
             if self.macd_values.len() < self.signal_period {
                 return Signal::Hold;
             }
-            let macd_vec: Vec<f64> = self.macd_values.iter().copied().collect();
-            let seed = sma(&macd_vec);
+            let seed = sma(self.macd_values.iter().copied());
             self.signal_ema = Some(seed);
             self.prev_above = Some(macd > seed);
             return Signal::Hold; // First bar with full signal — no prior bar to cross from
@@ -120,10 +119,6 @@ impl Strategy for MACD {
         self.prev_above = Some(above);
         sig
     }
-}
-
-fn sma(prices: &[f64]) -> f64 {
-    prices.iter().sum::<f64>() / prices.len() as f64
 }
 
 #[cfg(test)]

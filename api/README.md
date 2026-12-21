@@ -6,7 +6,7 @@ FastAPI server over the Rust backtesting engine, plus the trading loop.
 
 ```bash
 # 1. Build and install the Rust extension into your active virtualenv
-cd ../backtesting-py && maturin develop
+cd ../backtesting-py && maturin develop --release
 
 # 2. Install API dependencies (add the yfinance extra for the default data provider)
 cd ../api && pip install -e ".[dev]"

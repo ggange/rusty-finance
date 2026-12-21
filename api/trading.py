@@ -1,4 +1,5 @@
 import asyncio
+import bisect
 import json
 import weakref
 from dataclasses import dataclass
@@ -7,12 +8,13 @@ from uuid import uuid4
 
 import api.db as db
 from api import risk
-from api.assets import asset_for, round_lot
+from api.assets import asset_for, dataset_for, round_lot
 from zoneinfo import ZoneInfo
 
 from api import options as opt
 from api.broker import QTY_EPSILON, Broker, OrderIntent, fold_fill
-from api.datasets import _data_dir, _read_csv_candles, load_dataset, candles_to_json
+from api import marketdata
+from api.datasets import _data_dir, load_dataset, candles_to_json
 
 try:
     import backtesting_py as bt
@@ -34,7 +36,7 @@ def _require_engine() -> None:
     """
     if not _ENGINE_AVAILABLE:
         raise EngineUnavailable(
-            "backtesting_py not installed — run: cd backtesting-py && maturin develop"
+            "backtesting_py not installed — run: cd backtesting-py && maturin develop --release"
         )
 
 
@@ -223,6 +225,11 @@ async def sync_open_orders(plan_id: str, broker) -> list[dict]:
             continue
 
         newly_filled = latest.filled_qty - row["filled_qty"]
+        # The venue's average spans every fill of the order; the ledger and the
+        # realized PnL need the price of just the shares that are new.
+        topup_price = incremental_fill_price(
+            row["filled_qty"], row["avg_fill_price"], latest.filled_qty, latest.avg_fill_price,
+        )
         recovered = row["status"] == "submitting"
         async with db.transaction() as conn:
             await db.update_order_state(
@@ -234,10 +241,10 @@ async def sync_open_orders(plan_id: str, broker) -> list[dict]:
                 position = await db.get_position(
                     plan_id, row["symbol"], row["strategy"], conn=conn
                 )
-                delta = SimpleFill(newly_filled, latest.avg_fill_price)
+                delta = SimpleFill(newly_filled, topup_price)
                 # Read PnL off the pre-update position, whose avg_price is still
                 # the cost basis the topped-up shares were bought at.
-                pnl = exit_pnl(row["side"], position, newly_filled, latest.avg_fill_price)
+                pnl = exit_pnl(row["side"], position, newly_filled, topup_price)
                 await apply_fill_to_ledger(
                     plan_id, row["symbol"], row["strategy"], row["side"], position, delta,
                     conn=conn,
@@ -259,6 +266,24 @@ async def sync_open_orders(plan_id: str, broker) -> list[dict]:
                 await db.update_intent(row["intent_id"], latest.status, pnl, conn=conn)
         synced.append(_sync_entry(row, latest.status, newly_filled))
     return synced
+
+
+def incremental_fill_price(
+    prev_qty: float, prev_avg: float, qty: float, avg: float
+) -> float:
+    """Price of the shares filled between two reports of one order.
+
+    Venues report `filled_avg_price` over *all* fills so far, so the new
+    shares' price is what turns the old weighted total into the new one. Falls
+    back to the cumulative average when nothing was filled before, or when the
+    reports don't combine into a positive price (a venue that revised its
+    average): the old behaviour, rather than an absurd cost basis.
+    """
+    new_qty = qty - prev_qty
+    if prev_qty <= 0 or new_qty <= 0:
+        return avg
+    price = (avg * qty - prev_avg * prev_qty) / new_qty
+    return price if price > 0 else avg
 
 
 async def _close_unsubmitted(row: dict) -> None:
@@ -307,7 +332,9 @@ _tick_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]
 )
 
 
-def _tick_lock() -> asyncio.Lock:
+def tick_lock() -> asyncio.Lock:
+    """The lock every tick holds. The kill switch takes it too, to cancel only
+    once a tick in flight has placed everything it is going to place."""
     loop = asyncio.get_running_loop()
     lock = _tick_locks.get(loop)
     if lock is None:
@@ -322,7 +349,7 @@ def new_client_order_id(intent_id: int) -> str:
 
 async def run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
     """Execute one tick of the trading loop, serialized against every other tick."""
-    async with _tick_lock():
+    async with tick_lock():
         return await _run_tick(plan_id, items, broker)
 
 
@@ -359,6 +386,12 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
     if broker.requires_limits:
         drifted = {d["symbol"]: d for d in (await reconcile(plan_id, broker))["drift"]}
 
+    # Orders the venue is still working (read after the sync above, so anything
+    # it just finished is no longer here). Their shares are not in the ledger
+    # yet, so deciding now would size against a position that is about to
+    # change — and buy the same thing twice.
+    working = await db.list_open_orders(plan_id)
+
     for item in items:
         symbol = item["symbol"]
         strategy_key = item["strategy_key"]
@@ -368,25 +401,30 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
 
         if symbol in drifted:
             d = drifted[symbol]
-            results.append({
-                "symbol": symbol, "asset_class": item.get("asset_class", "equity"),
-                "signal": None, "target": None, "date": None, "close": None, "intent": None,
-                "skipped": (
-                    f"reconciliation drift: ledger {d['ledger_qty']:g} vs broker "
-                    f"{d['broker_qty']:g}; no orders until reconciled"
-                ),
-            })
+            results.append(_skipped(item, (
+                f"reconciliation drift: ledger {d['ledger_qty']:g} vs broker "
+                f"{d['broker_qty']:g}; no orders until reconciled"
+            )))
             continue
 
-        candles_json = candles_to_json(candles)
-        raw = bt.latest_signal(strategy_json, candles_json)
-        latest = json.loads(raw)
+        pending = _working_order_for(item, working)
+        if pending is not None:
+            results.append(_skipped(item, (
+                f"order {pending['id']} ({pending['side']} {pending['qty']:g} "
+                f"{pending['symbol']}, {pending['status']}) still working at the venue; "
+                "no new orders until it finishes"
+            )))
+            continue
+
+        # The strategy runs over the whole history: off the loop, or a slow
+        # Python strategy freezes every request and the scheduler with it.
+        latest = await asyncio.to_thread(_latest_signal, strategy_json, candles)
         signal = latest["signal"]
         close = latest["close"]
 
         if item.get("options"):
             results.append(await _tick_options_item(
-                plan_id, item, latest, broker, limits, kill_switch, today,
+                plan_id, item, latest, broker, limits, today,
             ))
             continue
 
@@ -396,7 +434,6 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
         allow_short = item.get("allow_short", False)
 
         position = await db.get_position(plan_id, symbol, strategy_key)
-        held = position["qty"] if position else 0.0
         intent = decide(
             signal, position, close, cash_allocation, symbol, strategy_key,
             target=latest.get("target"), lot=item.get("lot", 1.0),
@@ -407,39 +444,11 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
 
         intent_dict = None
         if intent is not None:
-            # ── Risk chokepoint: nothing reaches the broker without passing here ──
-            stats = await db.daily_stats(plan_id, today)
-            decision = risk.evaluate(
-                side=intent.side,
-                qty=intent.qty,
-                price=intent.price,
-                limits=limits,
-                stats=stats,
-                kill_switch=kill_switch,
-                require_limits=broker.requires_limits,
-                held_qty=held,
+            status, decision, order, pnl = await _gate_and_submit(
+                plan_id, intent, position, broker,
+                signal=signal, signal_date=latest["date"], limits=limits, today=today,
                 allow_short=allow_short,
             )
-
-            order = None
-            pnl = None
-            if not decision.allowed:
-                # A pre-trade rejection never left the process: logged for the
-                # audit trail, free against the daily order budget.
-                status = decision.status
-                await db.record_intent(
-                    plan_id=plan_id, symbol=symbol, strategy=strategy_key,
-                    side=intent.side, qty=intent.qty, price=intent.price,
-                    signal=signal, reason=intent.reason, status=status,
-                    reached_broker=False, signal_date=latest["date"],
-                )
-            else:
-                order, pnl = await _submit_write_ahead(
-                    plan_id, symbol, strategy_key, signal, latest["date"],
-                    intent, position, broker,
-                )
-                status = order.status
-
             intent_dict = {
                 "side": intent.side,
                 "qty": intent.qty,
@@ -474,12 +483,51 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
     }
 
 
+def _latest_signal(strategy_json: str, candles: list[dict]) -> dict:
+    return json.loads(bt.latest_signal(strategy_json, candles_to_json(candles)))
+
+
+def _skipped(item: dict, reason: str) -> dict:
+    """A tick result for an item that placed no order and computed no signal.
+
+    An options item keeps the options result shape (`instrument`, `orders`).
+    """
+    result = {
+        "symbol": item["symbol"], "asset_class": item.get("asset_class", "equity"),
+        "signal": None, "target": None, "date": None, "close": None, "intent": None,
+        "skipped": reason,
+    }
+    if item.get("options"):
+        result.update(instrument="option", orders=[])
+    return result
+
+
+def _working_order_for(item: dict, open_orders: list[dict]) -> dict | None:
+    """The first open order that the item's next decision would collide with.
+
+    Matched on the item's own ledger key — symbol and strategy — since that is
+    the position the order will move. An options item trades its underlying's
+    contracts, so any open order on one of those counts.
+    """
+    symbol, strategy = item["symbol"], item["strategy_key"]
+    for row in open_orders:
+        if row["strategy"] != strategy:
+            continue
+        if item.get("options"):
+            contract = opt.parse_occ(row["symbol"])
+            if contract is not None and contract.underlying == symbol:
+                return row
+        elif row["symbol"] == symbol:
+            return row
+    return None
+
+
 def _today() -> date:
     """Today in New York, where option expiries are dated."""
     return datetime.now(ZoneInfo("America/New_York")).date()
 
 
-async def _tick_options_item(plan_id, item, latest, broker, limits, kill_switch, today) -> dict:
+async def _tick_options_item(plan_id, item, latest, broker, limits, today) -> dict:
     """Express one item's target through long calls or puts (see api.options)."""
     symbol, strategy_key = item["symbol"], item["strategy_key"]
     result = {
@@ -516,31 +564,73 @@ async def _tick_options_item(plan_id, item, latest, broker, limits, kill_switch,
             symbol=o.symbol, side=o.side, qty=o.qty, price=price, reason=o.reason,
             strategy=strategy_key, asset_class="option", limit_price=o.limit_price,
         )
-        stats = await db.daily_stats(plan_id, today)
-        decision = risk.evaluate(
-            side=o.side, qty=o.qty, price=price, limits=limits, stats=stats,
-            kill_switch=kill_switch, require_limits=broker.requires_limits,
-            held_qty=position["qty"] if position else 0.0,
+        status, decision, order, pnl = await _gate_and_submit(
+            plan_id, intent, position, broker,
+            signal=latest["signal"], signal_date=latest["date"], limits=limits, today=today,
             multiplier=opt.MULTIPLIER, instrument="option",
         )
         entry = {"symbol": o.symbol, "side": o.side, "qty": o.qty, "limit_price": o.limit_price,
                  "reason": o.reason, "allowed": decision.allowed,
-                 "rejected_reason": decision.reason, "realized_pnl": None}
-        if not decision.allowed:
-            await db.record_intent(
-                plan_id=plan_id, symbol=o.symbol, strategy=strategy_key, side=o.side,
-                qty=o.qty, price=price, signal=latest["signal"], reason=o.reason,
-                status=decision.status, reached_broker=False, signal_date=latest["date"],
-            )
-            entry["status"] = decision.status
-        else:
-            order, pnl = await _submit_write_ahead(
-                plan_id, o.symbol, strategy_key, latest["signal"], latest["date"],
-                intent, position, broker,
-            )
-            entry.update(status=order.status, realized_pnl=pnl, order=order.to_dict())
+                 "rejected_reason": decision.reason, "realized_pnl": pnl, "status": status}
+        if order is not None:
+            entry["order"] = order.to_dict()
         result["orders"].append(entry)
     return result
+
+
+async def _gate_and_submit(
+    plan_id: str,
+    intent: OrderIntent,
+    position: dict | None,
+    broker: Broker,
+    *,
+    signal: str,
+    signal_date: str,
+    limits: dict,
+    today: str,
+    allow_short: bool = False,
+    multiplier: float = 1.0,
+    instrument: str = "equity",
+):
+    """The risk chokepoint, then the venue: nothing reaches a broker another way.
+
+    The kill switch is read here, once per order, not once per tick: an
+    operator who halts while a tick is submitting must stop the orders that
+    tick has yet to place.
+
+    A pre-trade rejection never left the process: it is logged for the audit
+    trail and is free against the daily order budget.
+
+    Returns (status, decision, order, realized_pnl); order and PnL are None
+    when risk refused the order.
+    """
+    decision = risk.evaluate(
+        side=intent.side,
+        qty=intent.qty,
+        price=intent.price,
+        limits=limits,
+        stats=await db.daily_stats(plan_id, today),
+        kill_switch=await db.get_kill_switch(),
+        require_limits=broker.requires_limits,
+        held_qty=position["qty"] if position else 0.0,
+        allow_short=allow_short,
+        multiplier=multiplier,
+        instrument=instrument,
+    )
+    if not decision.allowed:
+        await db.record_intent(
+            plan_id=plan_id, symbol=intent.symbol, strategy=intent.strategy,
+            side=intent.side, qty=intent.qty, price=intent.price,
+            signal=signal, reason=intent.reason, status=decision.status,
+            reached_broker=False, signal_date=signal_date,
+        )
+        return decision.status, decision, None, None
+
+    order, pnl = await _submit_write_ahead(
+        plan_id, intent.symbol, intent.strategy, signal, signal_date,
+        intent, position, broker,
+    )
+    return order.status, decision, order, pnl
 
 
 async def _submit_write_ahead(
@@ -633,7 +723,10 @@ async def soak_report(plan_id: str | None = None) -> dict:
 
     vs_close: list[float] = []
     vs_open: list[float] = []
-    bars: dict[str, list[dict]] = {}
+    # Read every needed history in one go, off the loop.
+    bars = await asyncio.to_thread(
+        _histories, {o["symbol"] for o in filled if o["avg_fill_price"] and o["signal_date"]},
+    )
     for order in filled:
         fill = order["avg_fill_price"]
         if not fill:
@@ -680,20 +773,27 @@ def _bps_summary(samples: list[float]) -> dict:
     }
 
 
-def _next_open(cache: dict, symbol: str, signal_date: str | None) -> float | None:
+def _histories(symbols) -> dict[str, tuple[list[str], list[float]]]:
+    """(dates, opens) of each symbol's stored bars, for `_next_open`.
+
+    Blocking file reads: call it off the event loop. A missing or unreadable
+    file is an empty history, so its samples simply don't appear yet.
+    """
+    out = {}
+    for symbol in symbols:
+        # Orders carry the venue's symbol (BTC/USD); the bars are in its dataset.
+        candles = marketdata.read_csv(_data_dir() / dataset_for(symbol))
+        out[symbol] = ([c["date"] for c in candles], [c["open"] for c in candles])
+    return out
+
+
+def _next_open(histories: dict, symbol: str, signal_date: str | None) -> float | None:
     """Open of the first bar dated after `signal_date`, or None if not yet known."""
-    if not signal_date:
+    if not signal_date or symbol not in histories:
         return None
-    if symbol not in cache:
-        path = _data_dir() / f"{symbol}.csv"
-        try:
-            cache[symbol] = _read_csv_candles(path) if path.is_file() else []
-        except Exception:
-            cache[symbol] = []
-    for candle in cache[symbol]:
-        if candle["date"] > signal_date:
-            return candle["open"]
-    return None
+    dates, opens = histories[symbol]
+    i = bisect.bisect_right(dates, signal_date)  # stored bars are date-sorted
+    return opens[i] if i < len(dates) else None
 
 
 async def reconcile(plan_id: str | None, broker, tolerance: float = 1e-6) -> dict:

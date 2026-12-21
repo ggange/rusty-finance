@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use crate::strategy::{Signal, Strategy};
+use crate::strategy::{mean, Signal, Strategy};
 use crate::data::Candle;
 
 /// Bollinger Bands mean-reversion strategy.
@@ -45,7 +45,7 @@ impl Strategy for BollingerBands {
             return Signal::Hold;
         }
 
-        let m = mean(&self.prices);
+        let m = mean(self.prices.iter().copied());
         let sd = std_dev(&self.prices, m);
         let upper = m + self.std_dev_mult * sd;
         let lower = m - self.std_dev_mult * sd;
@@ -60,10 +60,6 @@ impl Strategy for BollingerBands {
             Signal::Hold
         }
     }
-}
-
-fn mean(prices: &VecDeque<f64>) -> f64 {
-    prices.iter().sum::<f64>() / prices.len() as f64
 }
 
 fn std_dev(prices: &VecDeque<f64>, m: f64) -> f64 {

@@ -146,6 +146,32 @@ def test_lost_submit_is_recovered_by_client_order_id_on_next_tick(db_path):
     assert result["reconciliation"]["in_sync"] is True
 
 
+def test_the_persistent_paper_venue_recovers_a_lost_submit_after_a_restart(db_path):
+    """The soak venue books the fill in SQLite, then the process dies before our
+    side commits. It could not look orders up by client id, so the restarted
+    tick closed the order as "never reached venue" while the venue held the
+    shares: permanent reconciliation drift on the broker meant for soaks."""
+    from api.broker import PersistentPaperBroker
+
+    class DiesAfterVenueBooks(PersistentPaperBroker):
+        async def submit(self, intent):
+            await super().submit(intent)
+            raise TimeoutError("process killed before the response was handled")
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(tick("p", DiesAfterVenueBooks()))
+
+    restarted = PersistentPaperBroker()  # a fresh process: nothing held in memory
+    result = asyncio.run(tick("p", restarted))
+
+    [order] = asyncio.run(db.list_orders(plan_id="p"))
+    assert order["status"] == "filled"
+    assert order["broker_order_id"].startswith("paper_sim-")
+    [position] = asyncio.run(db.list_positions("p"))
+    assert position["qty"] > 0
+    assert result["reconciliation"]["in_sync"] is True
+
+
 def test_submit_the_venue_never_saw_becomes_rejected(db_path):
     class NeverArrives(SimulatedPaperBroker):
         async def submit(self, intent):
@@ -227,6 +253,81 @@ def test_engaging_kill_switch_cancels_open_venue_orders(db_path, monkeypatch):
     assert released["canceled_orders"] == []
 
 
+def _two_buy_items(data_dir):
+    from api.tests.test_orders import BUY_CANDLES, write_csv
+
+    write_csv(data_dir / "BUY2.csv", BUY_CANDLES)
+    return trading.resolve_items([
+        {"dataset": "BUY.csv", "strategy": RSI2, "cash_allocation": 10_000.0},
+        {"dataset": "BUY2.csv", "strategy": RSI2, "cash_allocation": 10_000.0},
+    ])
+
+
+def test_a_kill_switch_engaged_mid_tick_stops_the_ticks_later_orders(db_path, data_dir):
+    """The tick used to read the switch once, at its start. Engaged while the
+    tick was submitting, it cancelled what the venue held at that moment — and
+    the tick went on submitting its remaining items against its stale copy."""
+    class HaltsAfterFirst(SimulatedPaperBroker):
+        async def submit(self, intent):
+            order = await super().submit(intent)
+            await db.set_kill_switch(True, "operator halt")
+            return order
+
+    broker = HaltsAfterFirst()
+    out = asyncio.run(trading.run_tick("p", _two_buy_items(data_dir), broker))
+
+    first, second = out["results"]
+    assert first["intent"]["status"] == "filled"
+    assert second["intent"]["allowed"] is False
+    assert "kill switch" in second["intent"]["rejected_reason"]
+    assert len(broker._orders) == 1, "nothing may reach the venue after the halt"
+
+
+def test_engaging_the_kill_switch_cancels_after_an_in_flight_tick_drains(db_path, data_dir):
+    """Cancelling while a tick is mid-submit can miss the order that submit is
+    about to place. The route waits for the tick to finish, then cancels, so
+    every order the tick placed is covered by the cancel."""
+    from api.main import KillSwitchRequest, set_trade_killswitch
+
+    events: list[str] = []
+    in_submit = asyncio.Event()
+    release = asyncio.Event()
+
+    class Slow(SimulatedPaperBroker):
+        async def submit(self, intent):
+            in_submit.set()
+            await release.wait()
+            events.append("submitted")
+            return await super().submit(intent)
+
+        async def cancel_open_orders(self):
+            events.append("canceled")
+            return []
+
+    async def scenario():
+        broker = Slow(fill_ratio=0.0)
+        broker_mod._broker = broker
+        try:
+            tick_task = asyncio.create_task(
+                trading.run_tick("p", _two_buy_items(data_dir)[:1], broker)
+            )
+            await in_submit.wait()
+            halt = asyncio.create_task(
+                set_trade_killswitch(KillSwitchRequest(engaged=True, reason="halt"))
+            )
+            await asyncio.sleep(0.05)
+            assert not halt.done(), "the halt must wait for the in-flight tick"
+            release.set()
+            await tick_task
+            return await halt
+        finally:
+            broker_mod.reset_broker()
+
+    body = asyncio.run(scenario())
+    assert body["engaged"] is True
+    assert events == ["submitted", "canceled"]
+
+
 def test_simulated_brokers_cancel_nothing(db_path):
     assert asyncio.run(SimulatedPaperBroker().cancel_open_orders()) == []
 
@@ -256,6 +357,33 @@ def test_soak_compares_fills_with_the_next_bars_open(db_path, data_dir):
     assert nxt["samples"] == 1
     # Filled at 50 against an assumed 55 open: 909 bps *better* than assumed.
     assert nxt["mean"] == pytest.approx((50 - 55) / 55 * 10_000)
+
+
+def _crypto_fill_then_next_bar(data_dir, dataset):
+    from api.tests.test_orders import BUY_CANDLES, write_csv
+
+    write_csv(data_dir / dataset, BUY_CANDLES)
+    item = {"dataset": dataset, "strategy": RSI2, "cash_allocation": 1000.0}
+    asyncio.run(trading.run_tick("p", trading.resolve_items([item]), SimulatedPaperBroker()))
+    with (data_dir / dataset).open("a", newline="") as f:
+        csv.writer(f).writerow(["2024-02-01", 55.0, 55.0, 55.0, 55.0, 1000])
+    return asyncio.run(trading.soak_report("p"))["slippage_bps"]["vs_next_open"]
+
+
+def test_soak_finds_the_next_open_of_a_crypto_fill(db_path, data_dir):
+    """Orders carry the venue symbol, ETH/USD. Looked up as "ETH/USD.csv" the
+    history was never found, so crypto fills never got a next-open sample."""
+    nxt = _crypto_fill_then_next_bar(data_dir, "ETH-USD.csv")
+    assert nxt["samples"] == 1
+    assert nxt["mean"] == pytest.approx((50 - 55) / 55 * 10_000)
+
+
+def test_soak_maps_a_registered_venue_symbol_back_to_its_dataset(db_path, data_dir):
+    from api import assets
+
+    assets.register("XBT.csv", symbol="XBT", asset_class="crypto", venue_symbol="BTC/USD")
+    nxt = _crypto_fill_then_next_bar(data_dir, "XBT.csv")
+    assert nxt["samples"] == 1
 
 
 def test_broker_endpoint_reports_whether_fills_are_simulated(db_path):

@@ -128,6 +128,19 @@ def asset_for(dataset: str) -> Asset:
     )
 
 
+def dataset_for(venue_symbol: str) -> str:
+    """The dataset file holding `venue_symbol`'s history: `asset_for` reversed.
+
+    Orders and positions are keyed by the venue's symbol ("BTC/USD"); the bars
+    live in a dataset ("BTC-USD.csv"). A registered entry wins; otherwise the
+    venue's slash becomes the dataset's dash, the inverse of `_guess`.
+    """
+    for dataset, entry in _load().items():
+        if entry.get("venue_symbol", entry.get("symbol")) == venue_symbol:
+            return dataset
+    return f"{venue_symbol.replace('/', '-')}.csv"
+
+
 def register(dataset: str, *, symbol: str, asset_class: str, venue_symbol: str) -> Asset:
     """Record what `dataset` is. Written atomically."""
     rules(asset_class)  # validates

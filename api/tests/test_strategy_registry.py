@@ -175,6 +175,28 @@ def test_returning_the_same_target_every_bar_rebalances_unless_banded(reg):
     assert len(calm) >= 1
 
 
+@pytest.mark.parametrize("band", ["0.05", float("nan"), -0.1])
+def test_a_band_that_is_not_a_fraction_is_an_error_not_zero(reg, band):
+    class Misbanded(Strategy):
+        rebalance_band = band
+
+        def next(self, bar):
+            return 0.5
+
+    with pytest.raises(bt.StrategyError, match="rebalance_band"):
+        backtest(Misbanded, candles()[:60])
+
+
+def test_an_integer_band_is_accepted(reg):
+    class Unbanded(Strategy):
+        rebalance_band = 0
+
+        def next(self, bar):
+            return 0.5
+
+    assert backtest(Unbanded, candles()[:60])["trades"]
+
+
 def test_run_returns_plots_and_exposure(reg):
     class Half(Strategy):
         def next(self, bar):

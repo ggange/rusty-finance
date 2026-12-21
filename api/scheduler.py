@@ -1,17 +1,21 @@
 """Wall-clock trading loop: refresh bars, then tick every enabled plan.
 
 This is the piece that moves the system from file-replay to a live loop. An
-AsyncIOScheduler started in the FastAPI lifespan runs two jobs, one per market
-calendar, each refreshing its items' datasets from the configured data provider
+AsyncIOScheduler started in the FastAPI lifespan runs three jobs, each
+refreshing its items' datasets from the configured data provider
 (RUSTY_FINANCE_DATA_PROVIDER, default yfinance) and then ticking them:
 
 * **Equities** on a weekday cron, default 16:30 America/New_York: after the US
   close, so the day's final bar is settled.
+* **Options legs** on a weekday cron, default 09:35 America/New_York: option
+  orders are accepted only in regular hours, so this runs just after the open,
+  on the previous day's completed bar.
 * **Crypto** every day, default 00:05 UTC: crypto trades around the clock and
   its daily bar closes at midnight UTC, so the job runs just after.
+  RUSTY_FINANCE_CRYPTO_SCHEDULER=0 turns it off.
 
-A plan may hold both; each job ticks only its own asset class's items. A
-manual run (/trade/schedule/run) ticks everything.
+A plan may hold all three; each job ticks only its own items. A manual run
+(/trade/schedule/run) ticks everything.
 
 Safety notes:
 
@@ -188,7 +192,7 @@ async def run_all_plans(refresh: bool | None = None, asset_class: str | None = N
     for plan in plans:
         plan_id = plan["plan_id"]
         try:
-            resolved = trading.resolve_items(plan["items"])
+            resolved = await asyncio.to_thread(trading.resolve_items, plan["items"])
             tick = await trading.run_tick(plan_id, resolved, broker)
             plan_results.append({"plan_id": plan_id, "status": "ok", **tick})
         except Exception as e:

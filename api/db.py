@@ -145,6 +145,13 @@ _MIGRATIONS = [
     # Our idempotency key at the venue. Written before submit, so an order whose
     # submit call failed mid-flight can still be found and resolved later.
     ("orders", "client_order_id", "ALTER TABLE orders ADD COLUMN client_order_id TEXT"),
+    # The same key on the simulated venue's side, so a write-ahead order whose
+    # submit never returned can be found there after a restart.
+    (
+        "venue_orders",
+        "client_order_id",
+        "ALTER TABLE venue_orders ADD COLUMN client_order_id TEXT",
+    ),
 ]
 
 
@@ -528,6 +535,7 @@ async def venue_record_order(
     avg_fill_price: float = 0.0,
     signal_price: float | None = None,
     reason: str | None = None,
+    client_order_id: str | None = None,
 ) -> None:
     ts = datetime.now(timezone.utc).isoformat()
     async with _conn() as db:
@@ -535,15 +543,15 @@ async def venue_record_order(
             """
             INSERT INTO venue_orders
               (broker_order_id, broker, symbol, side, qty, status, filled_qty,
-               avg_fill_price, signal_price, reason, created_at, updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+               avg_fill_price, signal_price, reason, client_order_id, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(broker_order_id) DO UPDATE SET
                 status=excluded.status, filled_qty=excluded.filled_qty,
                 avg_fill_price=excluded.avg_fill_price, reason=excluded.reason,
                 updated_at=excluded.updated_at
             """,
             (broker_order_id, broker, symbol, side, qty, status, filled_qty,
-             avg_fill_price, signal_price, reason, ts, ts),
+             avg_fill_price, signal_price, reason, client_order_id, ts, ts),
         )
 
 
@@ -551,6 +559,16 @@ async def venue_get_order(broker_order_id: str) -> dict | None:
     async with _conn() as db:
         cur = await db.execute(
             "SELECT * FROM venue_orders WHERE broker_order_id=?", (broker_order_id,)
+        )
+        row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def venue_get_order_by_client_id(broker: str, client_order_id: str) -> dict | None:
+    async with _conn() as db:
+        cur = await db.execute(
+            "SELECT * FROM venue_orders WHERE broker=? AND client_order_id=?",
+            (broker, client_order_id),
         )
         row = await cur.fetchone()
     return dict(row) if row else None

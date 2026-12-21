@@ -319,6 +319,8 @@ impl Portfolio {
     /// * **Shorts** credit the sale proceeds to cash; NAV stays
     ///   `cash + qty × price`. No borrow fee or margin interest is modelled, and
     ///   |target| ≤ 1 keeps gross exposure at most 1× NAV.
+    // `!(x > 0.0)` rather than `x <= 0.0`: the negation also rejects NaN.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     pub fn execute_target(&mut self, target: f64, price: f64, band: f64, date: NaiveDate) {
         if !(price > 0.0) || !target.is_finite() { return; }
         let mut target = target.clamp(-1.0, 1.0);
@@ -414,6 +416,12 @@ impl Portfolio {
     pub fn exposure(&self) -> &[ExposurePoint] { &self.exposure }
     pub fn trades(&self) -> &[TradeRecord] { &self.trades }
     pub fn cash(&self) -> f64 { self.cash }
+
+    /// Consume the portfolio, handing over its recorded series without copying:
+    /// `(equity_curve, trades, exposure)`.
+    pub fn into_series(self) -> (Vec<EquityPoint>, Vec<TradeRecord>, Vec<ExposurePoint>) {
+        (self.equity_curve, self.trades, self.exposure)
+    }
 }
 
 #[cfg(test)]
