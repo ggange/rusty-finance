@@ -154,9 +154,11 @@ def env(monkeypatch, tmp_path):
 @pytest.fixture()
 def slow_csv(monkeypatch):
     """Make every dataset read block for STALL seconds, from the moment it's on."""
-    from api import datasets
+    # The one parser every reader calls through its module at call time, so
+    # this reaches them all, whatever was imported before.
+    from api import marketdata
 
-    real = datasets._read_csv_candles
+    real = marketdata.parse_csv
     state = {"on": False}
 
     def slow(path):
@@ -164,7 +166,7 @@ def slow_csv(monkeypatch):
             time.sleep(STALL)
         return real(path)
 
-    monkeypatch.setattr(datasets, "_read_csv_candles", slow)
+    monkeypatch.setattr(marketdata, "parse_csv", slow)
     return state
 
 

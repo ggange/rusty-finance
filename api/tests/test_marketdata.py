@@ -46,6 +46,27 @@ def test_read_csv_of_missing_or_garbage_file_is_empty(tmp_path):
     assert md.read_csv(tmp_path / "bad.csv") == []
 
 
+def test_one_parser_reads_lowercase_headers_and_a_missing_volume(tmp_path):
+    """Two readers used to disagree: the catalog's accepted lowercase headers,
+    the refresh's returned [] for them — and so re-fetched the whole history."""
+    path = tmp_path / "low.csv"
+    path.write_text("date,open,high,low,close\n2024-01-02,1,2,0.5,1.5\n")
+    expected = [{"date": "2024-01-02", "open": 1.0, "high": 2.0, "low": 0.5,
+                 "close": 1.5, "volume": 0}]
+    assert md.parse_csv(path) == expected
+    assert md.read_csv(path) == expected
+
+
+def test_the_strict_parser_names_the_file_and_line_of_a_bad_row(tmp_path):
+    path = tmp_path / "bad.csv"
+    path.write_text("Date,Open,High,Low,Close,Volume\n"
+                    "2024-01-02,1,1,1,1,10\n"
+                    "2024-01-03,1,,1,1,10\n")
+    with pytest.raises(ValueError, match=r"bad\.csv line 3: missing High"):
+        md.parse_csv(path)
+    assert md.read_csv(path) == []  # the lenient reader still degrades to empty
+
+
 def test_merge_dedupes_with_the_new_bar_winning_and_sorts():
     old = [bar("2024-01-02", 10), bar("2024-01-03", 11)]
     new = [bar("2024-01-04", 12), bar("2024-01-03", 11.5)]

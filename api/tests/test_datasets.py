@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from api import datasets
+from api import datasets, marketdata
 
 
 def write(path, n_rows: int, start_day: int = 1) -> None:
@@ -18,13 +18,13 @@ def catalog(monkeypatch, tmp_path):
     """A data dir, and a counter of how many times each CSV is parsed."""
     monkeypatch.setenv("RUSTY_FINANCE_DATA_DIR", str(tmp_path))
     parsed: list[str] = []
-    real = datasets._read_csv_candles
+    real = marketdata.parse_csv
 
     def counting(path):
         parsed.append(path.name)
         return real(path)
 
-    monkeypatch.setattr(datasets, "_read_csv_candles", counting)
+    monkeypatch.setattr(marketdata, "parse_csv", counting)
     return tmp_path, parsed
 
 

@@ -13,7 +13,8 @@ from zoneinfo import ZoneInfo
 
 from api import options as opt
 from api.broker import QTY_EPSILON, Broker, OrderIntent, fold_fill
-from api.datasets import _data_dir, _read_csv_candles, load_dataset, candles_to_json
+from api import marketdata
+from api.datasets import _data_dir, load_dataset, candles_to_json
 
 try:
     import backtesting_py as bt
@@ -781,11 +782,7 @@ def _histories(symbols) -> dict[str, tuple[list[str], list[float]]]:
     out = {}
     for symbol in symbols:
         # Orders carry the venue's symbol (BTC/USD); the bars are in its dataset.
-        path = _data_dir() / dataset_for(symbol)
-        try:
-            candles = _read_csv_candles(path) if path.is_file() else []
-        except Exception:
-            candles = []
+        candles = marketdata.read_csv(_data_dir() / dataset_for(symbol))
         out[symbol] = ([c["date"] for c in candles], [c["open"] for c in candles])
     return out
 

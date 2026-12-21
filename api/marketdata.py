@@ -62,24 +62,54 @@ class Provider(Protocol):
 
 # ─── CSV I/O ──────────────────────────────────────────────────────────────────
 
+def parse_csv(path: Path) -> list[dict]:
+    """Every bar of a dataset CSV, strictly: the one parser for stored bars.
+
+    Headers may be capitalised (`Date`) or not (`date`); `Volume` is optional
+    and defaults to 0. A row missing a field, or holding something that isn't a
+    number, raises ValueError naming the file and line, so a broken file is
+    an error rather than a silently shorter history.
+    """
+    def field(row: dict, name: str, line: int) -> str:
+        for key in (name, name.lower()):
+            value = row.get(key)
+            if value not in (None, ""):
+                return value
+        raise ValueError(f"{path.name} line {line}: missing {name}")
+
+    def number(row: dict, name: str, line: int) -> float:
+        raw = field(row, name, line)
+        try:
+            return float(raw)
+        except ValueError:
+            raise ValueError(f"{path.name} line {line}: {name} {raw!r} is not a number") from None
+
+    bars = []
+    with path.open(newline="") as f:
+        for line, row in enumerate(csv.DictReader(f), start=2):  # line 1 is the header
+            volume = row.get("Volume") or row.get("volume")
+            bars.append({
+                "date": str(field(row, "Date", line)),
+                "open": number(row, "Open", line),
+                "high": number(row, "High", line),
+                "low": number(row, "Low", line),
+                "close": number(row, "Close", line),
+                "volume": int(float(volume)) if volume else 0,
+            })
+    return bars
+
+
 def read_csv(path: Path) -> list[dict]:
-    """Stored bars, or [] if the file is missing, empty or unreadable."""
+    """Stored bars, or [] if the file is missing, empty or unreadable.
+
+    The lenient front of `parse_csv`, for callers that treat a broken file
+    like a missing one (the refresh refetches; the soak skips its samples).
+    """
     if not path.is_file():
         return []
     try:
-        with path.open(newline="") as f:
-            rows = []
-            for r in csv.DictReader(f):
-                rows.append({
-                    "date": str(r["Date"]),
-                    "open": float(r["Open"]),
-                    "high": float(r["High"]),
-                    "low": float(r["Low"]),
-                    "close": float(r["Close"]),
-                    "volume": int(float(r.get("Volume") or 0)),
-                })
-            return rows
-    except (KeyError, ValueError, csv.Error):
+        return parse_csv(path)
+    except (ValueError, csv.Error):
         return []
 
 

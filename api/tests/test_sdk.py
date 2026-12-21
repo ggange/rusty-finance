@@ -250,3 +250,14 @@ def test_indicators_expose_their_latest_value():
     s.update(1)
     s.update(3)
     assert s.value == 2.0 and s.ready
+
+
+def test_a_malformed_csv_passed_to_backtest_is_an_error_not_an_empty_run(tmp_path):
+    """The SDK read a user's CSV leniently, so a broken file became an empty
+    dataset and the backtest ran on nothing instead of saying why."""
+    from api.sdk import backtest
+
+    path = tmp_path / "mine.csv"
+    path.write_text("Date,Open,High,Low,Close,Volume\n2024-01-02,1,1,oops,1,10\n")
+    with pytest.raises(ValueError, match=r"mine\.csv line 2"):
+        backtest("ma_sma", path, short_window=2, long_window=3)
