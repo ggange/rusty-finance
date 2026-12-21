@@ -438,7 +438,7 @@ def _require_engine() -> None:
     if not _ENGINE_AVAILABLE:
         raise HTTPException(
             status_code=503,
-            detail="backtesting_py not installed — run: cd backtesting-py && maturin develop",
+            detail="backtesting_py not installed — run: cd backtesting-py && maturin develop --release",
         )
 
 

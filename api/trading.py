@@ -35,7 +35,7 @@ def _require_engine() -> None:
     """
     if not _ENGINE_AVAILABLE:
         raise EngineUnavailable(
-            "backtesting_py not installed — run: cd backtesting-py && maturin develop"
+            "backtesting_py not installed — run: cd backtesting-py && maturin develop --release"
         )
 
 

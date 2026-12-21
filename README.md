@@ -128,9 +128,10 @@ Run the full app with three terminals (all from the repo root, with `.venv` acti
 ```bash
 source .venv/bin/activate
 cd backtesting-py
-maturin develop
+maturin develop --release
 ```
-(Re-run after Rust changes; bindings are installed into `.venv`.)
+(Re-run after Rust changes; bindings are installed into `.venv`. Without `--release`
+the engine is an unoptimized debug build, 10-15x slower on sweeps.)
 
 **Terminal 2 — Start FastAPI backend:**
 ```bash
@@ -163,7 +164,7 @@ cargo doc --open    # browse rustdoc
 
 ```bash
 cd backtesting-py
-maturin develop     # build and install into current virtualenv
+maturin develop --release   # build optimized and install into current virtualenv
 ```
 
 ### API
@@ -606,7 +607,7 @@ Another process is listening on port 8000. Either:
 - Or use a different port: `uvicorn api.main:app --reload --port 8001` (then update frontend proxy in `frontend/vite.config.ts`)
 
 **"ModuleNotFoundError: No module named 'backtesting_py'"**
-The Python bindings haven't been built. Run `cd backtesting-py && maturin develop` and ensure you're in the same Python venv.
+The Python bindings haven't been built. Run `cd backtesting-py && maturin develop --release` and ensure you're in the same Python venv.
 
 **"Connection refused" when frontend tries to reach backend**
 - Check backend is running: `curl http://localhost:8000/health`
@@ -631,7 +632,7 @@ Use a different port and update your browser URL.
 **"Engine unavailable" message in the UI**
 The FastAPI backend isn't responding or the bindings aren't built. Check:
 1. `.venv` is activated (`source .venv/bin/activate`)
-2. `maturin develop` completed successfully (from `backtesting-py/`)
+2. `maturin develop --release` completed successfully (from `backtesting-py/`)
 3. `uvicorn api.main:app --reload` is running (from repo root)
 4. `curl http://localhost:8000/health` returns `{"status":"ok","engine":"available"}`
 

@@ -35,8 +35,8 @@ setup:
 
 bindings:
 	@if [ ! -f "$(MATURIN)" ]; then echo "ERROR: .venv not found. Run 'make setup' first."; exit 1; fi
-	@echo "→ Building Rust bindings..."
-	cd backtesting-py && $(MATURIN) develop
+	@echo "→ Building Rust bindings (release: a debug build runs the engine 10-15x slower)..."
+	cd backtesting-py && $(MATURIN) develop --release
 
 dev: bindings
 	@bash scripts/dev.sh
