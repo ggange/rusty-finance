@@ -157,7 +157,7 @@ export function ConfigPanel({
 
       {!engineAvailable && (
         <p className="text-center text-xs text-amber-400">
-          Engine unavailable — run <code>maturin develop</code> in
+          Engine unavailable — run <code>maturin develop --release</code> in
           backtesting-py.
         </p>
       )}

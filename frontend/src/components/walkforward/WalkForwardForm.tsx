@@ -1,20 +1,17 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { ParamRangeGrid } from "../config/ParamRangeGrid";
-import { seedRanges, sweepableParams } from "../../lib/paramRanges";
+import {
+  EngineUnavailableNote,
+  FillTimingField,
+  GridSearchBaseFields,
+} from "../config/GridSearchFields";
+import { sweepableParams } from "../../lib/paramRanges";
+import { useGridSearchForm } from "../../state/useGridSearchForm";
 import { Button } from "../ui/Button";
 import { Field } from "../ui/Field";
 import { Input } from "../ui/Input";
 import { Panel } from "../ui/Panel";
-import { Select } from "../ui/Select";
-import { METRIC_OPTIONS } from "../../lib/metrics";
-import type {
-  Dataset,
-  FillTiming,
-  ParamRange,
-  StrategyMeta,
-  StrategyType,
-  WalkForwardRequest,
-} from "../../types/api";
+import type { Dataset, StrategyMeta, WalkForwardRequest } from "../../types/api";
 
 interface WalkForwardFormProps {
   strategies: StrategyMeta[];
@@ -37,92 +34,39 @@ export function WalkForwardForm({
   running,
   engineAvailable,
 }: WalkForwardFormProps) {
-  const [dataset, setDataset] = useState(datasets[0]?.name ?? "");
-  const [strategyType, setStrategyType] = useState<StrategyType>(strategies[0]?.type ?? "ma_ema");
-  const [metric, setMetric] = useState("sharpe_ratio");
+  const form = useGridSearchForm(strategies, datasets);
   const [nWindows, setNWindows] = useState(5);
   const [trainFrac, setTrainFrac] = useState(0.7);
-  const [fillTiming, setFillTiming] = useState<FillTiming>("next_open");
-  const [paramRanges, setParamRanges] = useState<Record<string, ParamRange>>({});
-
-  const selectedStrategy = strategies.find((s) => s.type === strategyType);
-
-  // Re-seed param ranges when strategy changes.
-  useEffect(() => {
-    if (!selectedStrategy) return;
-    setParamRanges(seedRanges(selectedStrategy.params));
-  }, [strategyType]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  function setRange(name: string, field: keyof ParamRange, value: number) {
-    setParamRanges((prev) => ({
-      ...prev,
-      [name]: { ...prev[name], [field]: value },
-    }));
-  }
 
   function handleSubmit() {
-    if (!dataset || !strategyType) return;
+    if (!form.dataset || !form.strategyType) return;
     onRun({
-      dataset,
-      strategy_type: strategyType,
-      param_ranges: paramRanges,
+      dataset: form.dataset,
+      strategy_type: form.strategyType,
+      param_ranges: form.paramRanges,
       n_windows: nWindows,
       train_frac: trainFrac,
-      metric,
+      metric: form.metric,
       initial_cash: initialCash,
       commission,
       slippage_pct: slippagePct,
-      fill_timing: fillTiming,
+      fill_timing: form.fillTiming,
     });
   }
 
-  const canRun = !!dataset && !!strategyType && engineAvailable && !running;
+  const canRun = !!form.dataset && !!form.strategyType && engineAvailable && !running;
 
   return (
     <div className="space-y-4">
       <Panel title="Walk-forward settings">
         <div className="space-y-3">
-          <Field label="Dataset" htmlFor="wf-dataset">
-            <Select
-              id="wf-dataset"
-              value={dataset}
-              onChange={(e) => setDataset(e.target.value)}
-            >
-              {datasets.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.symbol}
-                </option>
-              ))}
-            </Select>
-          </Field>
-
-          <Field label="Strategy" htmlFor="wf-strategy">
-            <Select
-              id="wf-strategy"
-              value={strategyType}
-              onChange={(e) => setStrategyType(e.target.value as StrategyType)}
-            >
-              {strategies.map((s) => (
-                <option key={s.type} value={s.type}>
-                  {s.name}
-                </option>
-              ))}
-            </Select>
-          </Field>
-
-          <Field label="Optimise by" htmlFor="wf-metric">
-            <Select
-              id="wf-metric"
-              value={metric}
-              onChange={(e) => setMetric(e.target.value)}
-            >
-              {METRIC_OPTIONS.map((m) => (
-                <option key={m.value} value={m.value}>
-                  {m.label}
-                </option>
-              ))}
-            </Select>
-          </Field>
+          <GridSearchBaseFields
+            form={form}
+            strategies={strategies}
+            datasets={datasets}
+            idPrefix="wf-"
+            metricLabel="Optimise by"
+          />
 
           <div className="grid grid-cols-2 gap-3">
             <Field label="Windows" htmlFor="wf-windows" hint="Number of rolling folds (≥ 2)">
@@ -149,28 +93,19 @@ export function WalkForwardForm({
             </Field>
           </div>
 
-          <Field label="Fill timing" htmlFor="wf-fill-timing" hint="Next open = realistic; Close = legacy">
-            <Select
-              id="wf-fill-timing"
-              value={fillTiming}
-              onChange={(e) => setFillTiming(e.target.value as FillTiming)}
-            >
-              <option value="next_open">Next open (realistic)</option>
-              <option value="close">Close (legacy)</option>
-            </Select>
-          </Field>
+          <FillTimingField form={form} idPrefix="wf-" />
         </div>
       </Panel>
 
-      {selectedStrategy && (
+      {form.selectedStrategy && (
         <Panel title="Parameter ranges">
           <p className="mb-3 text-xs text-slate-500">
             Define ranges for the parameter grid. Best combo per fold is chosen by the selected metric.
           </p>
           <ParamRangeGrid
-            params={sweepableParams(selectedStrategy.params)}
-            ranges={paramRanges}
-            onChange={setRange}
+            params={sweepableParams(form.selectedStrategy.params)}
+            ranges={form.paramRanges}
+            onChange={form.setRange}
             idPrefix="wf-"
           />
         </Panel>
@@ -186,11 +121,7 @@ export function WalkForwardForm({
         {running ? "Running walk-forward…" : "Run walk-forward"}
       </Button>
 
-      {!engineAvailable && (
-        <p className="text-center text-xs text-amber-400">
-          Engine unavailable — run <code>maturin develop</code> in backtesting-py.
-        </p>
-      )}
+      {!engineAvailable && <EngineUnavailableNote />}
     </div>
   );
 }
