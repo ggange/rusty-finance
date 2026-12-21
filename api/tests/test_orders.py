@@ -322,6 +322,48 @@ def test_a_topped_up_exit_reports_its_realized_pnl(db_path, data_dir):
     )
 
 
+def test_a_top_up_at_a_new_price_keeps_the_true_cost_basis(db_path):
+    """Venues report `avg_fill_price` over *all* fills of an order, not the
+    latest one. A top-up must be booked at the price of its own shares, which
+    is backed out of the two cumulative averages — booking it at the cumulative
+    average understates the cost basis whenever the price moved in between.
+    """
+    broker = SimulatedPaperBroker(fill_ratio=0.5)
+    asyncio.run(trading.run_tick("p", items(), broker))  # 100 of 200 @ 50
+
+    order = broker._orders["sim-1"]
+    order.status = "filled"
+    order.filled_qty = 200.0
+    order.avg_fill_price = (100 * 50.0 + 100 * 60.0) / 200  # the rest @ 60 → 55
+    asyncio.run(trading.sync_open_orders("p", broker))
+
+    position = asyncio.run(db.get_position("p", "BUY", RSI2_KEY))
+    assert position["qty"] == pytest.approx(200.0)
+    assert position["avg_price"] == pytest.approx(55.0)
+
+
+def test_a_topped_up_exit_realizes_pnl_at_the_top_up_price(db_path, data_dir):
+    """The second half of a partial exit realizes PnL at the price its own
+    shares sold for, not at the order's cumulative average."""
+    asyncio.run(trading.run_tick("p", items(), SimulatedPaperBroker()))  # 200 @ 50
+    entry_pnl = asyncio.run(db.daily_stats("p", _today()))["realized_pnl"]
+
+    write_csv(data_dir / "BUY.csv", make_candles([100.0] * 30 + [200.0]))
+    half = SimulatedPaperBroker(fill_ratio=0.5)
+    asyncio.run(trading.run_tick("p", items(), half))  # sells 100 @ 200
+
+    row = asyncio.run(db.list_open_orders("p"))[0]
+    order = half._orders[row["broker_order_id"]]
+    order.status = "filled"
+    order.filled_qty = 200.0
+    order.avg_fill_price = (100 * 200.0 + 100 * 220.0) / 200  # the rest @ 220 → 210
+    asyncio.run(trading.sync_open_orders("p", half))
+
+    realized = asyncio.run(db.daily_stats("p", _today()))["realized_pnl"] - entry_pnl
+    # 100 × (200 − 50) at submit, then 100 × (220 − 50) on the top-up.
+    assert realized == pytest.approx(15_000.0 + 17_000.0)
+
+
 def test_soak_realized_pnl_includes_topped_up_fills(db_path, data_dir):
     """/trade/soak reports realized PnL from the same source as the loss cap, so
     a partial exit completed on a later tick is counted in full."""

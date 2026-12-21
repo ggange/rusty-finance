@@ -223,6 +223,11 @@ async def sync_open_orders(plan_id: str, broker) -> list[dict]:
             continue
 
         newly_filled = latest.filled_qty - row["filled_qty"]
+        # The venue's average spans every fill of the order; the ledger and the
+        # realized PnL need the price of just the shares that are new.
+        topup_price = incremental_fill_price(
+            row["filled_qty"], row["avg_fill_price"], latest.filled_qty, latest.avg_fill_price,
+        )
         recovered = row["status"] == "submitting"
         async with db.transaction() as conn:
             await db.update_order_state(
@@ -234,10 +239,10 @@ async def sync_open_orders(plan_id: str, broker) -> list[dict]:
                 position = await db.get_position(
                     plan_id, row["symbol"], row["strategy"], conn=conn
                 )
-                delta = SimpleFill(newly_filled, latest.avg_fill_price)
+                delta = SimpleFill(newly_filled, topup_price)
                 # Read PnL off the pre-update position, whose avg_price is still
                 # the cost basis the topped-up shares were bought at.
-                pnl = exit_pnl(row["side"], position, newly_filled, latest.avg_fill_price)
+                pnl = exit_pnl(row["side"], position, newly_filled, topup_price)
                 await apply_fill_to_ledger(
                     plan_id, row["symbol"], row["strategy"], row["side"], position, delta,
                     conn=conn,
@@ -259,6 +264,24 @@ async def sync_open_orders(plan_id: str, broker) -> list[dict]:
                 await db.update_intent(row["intent_id"], latest.status, pnl, conn=conn)
         synced.append(_sync_entry(row, latest.status, newly_filled))
     return synced
+
+
+def incremental_fill_price(
+    prev_qty: float, prev_avg: float, qty: float, avg: float
+) -> float:
+    """Price of the shares filled between two reports of one order.
+
+    Venues report `filled_avg_price` over *all* fills so far, so the new
+    shares' price is what turns the old weighted total into the new one. Falls
+    back to the cumulative average when nothing was filled before, or when the
+    reports don't combine into a positive price (a venue that revised its
+    average): the old behaviour, rather than an absurd cost basis.
+    """
+    new_qty = qty - prev_qty
+    if prev_qty <= 0 or new_qty <= 0:
+        return avg
+    price = (avg * qty - prev_avg * prev_qty) / new_qty
+    return price if price > 0 else avg
 
 
 async def _close_unsubmitted(row: dict) -> None:
