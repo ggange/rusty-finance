@@ -227,6 +227,81 @@ def test_engaging_kill_switch_cancels_open_venue_orders(db_path, monkeypatch):
     assert released["canceled_orders"] == []
 
 
+def _two_buy_items(data_dir):
+    from api.tests.test_orders import BUY_CANDLES, write_csv
+
+    write_csv(data_dir / "BUY2.csv", BUY_CANDLES)
+    return trading.resolve_items([
+        {"dataset": "BUY.csv", "strategy": RSI2, "cash_allocation": 10_000.0},
+        {"dataset": "BUY2.csv", "strategy": RSI2, "cash_allocation": 10_000.0},
+    ])
+
+
+def test_a_kill_switch_engaged_mid_tick_stops_the_ticks_later_orders(db_path, data_dir):
+    """The tick used to read the switch once, at its start. Engaged while the
+    tick was submitting, it cancelled what the venue held at that moment — and
+    the tick went on submitting its remaining items against its stale copy."""
+    class HaltsAfterFirst(SimulatedPaperBroker):
+        async def submit(self, intent):
+            order = await super().submit(intent)
+            await db.set_kill_switch(True, "operator halt")
+            return order
+
+    broker = HaltsAfterFirst()
+    out = asyncio.run(trading.run_tick("p", _two_buy_items(data_dir), broker))
+
+    first, second = out["results"]
+    assert first["intent"]["status"] == "filled"
+    assert second["intent"]["allowed"] is False
+    assert "kill switch" in second["intent"]["rejected_reason"]
+    assert len(broker._orders) == 1, "nothing may reach the venue after the halt"
+
+
+def test_engaging_the_kill_switch_cancels_after_an_in_flight_tick_drains(db_path, data_dir):
+    """Cancelling while a tick is mid-submit can miss the order that submit is
+    about to place. The route waits for the tick to finish, then cancels, so
+    every order the tick placed is covered by the cancel."""
+    from api.main import KillSwitchRequest, set_trade_killswitch
+
+    events: list[str] = []
+    in_submit = asyncio.Event()
+    release = asyncio.Event()
+
+    class Slow(SimulatedPaperBroker):
+        async def submit(self, intent):
+            in_submit.set()
+            await release.wait()
+            events.append("submitted")
+            return await super().submit(intent)
+
+        async def cancel_open_orders(self):
+            events.append("canceled")
+            return []
+
+    async def scenario():
+        broker = Slow(fill_ratio=0.0)
+        broker_mod._broker = broker
+        try:
+            tick_task = asyncio.create_task(
+                trading.run_tick("p", _two_buy_items(data_dir)[:1], broker)
+            )
+            await in_submit.wait()
+            halt = asyncio.create_task(
+                set_trade_killswitch(KillSwitchRequest(engaged=True, reason="halt"))
+            )
+            await asyncio.sleep(0.05)
+            assert not halt.done(), "the halt must wait for the in-flight tick"
+            release.set()
+            await tick_task
+            return await halt
+        finally:
+            broker_mod.reset_broker()
+
+    body = asyncio.run(scenario())
+    assert body["engaged"] is True
+    assert events == ["submitted", "canceled"]
+
+
 def test_simulated_brokers_cancel_nothing(db_path):
     assert asyncio.run(SimulatedPaperBroker().cancel_open_orders()) == []
 

@@ -1118,13 +1118,20 @@ async def set_trade_killswitch(req: KillSwitchRequest):
     new submissions alone is not a halt: a market order queued after the close
     would otherwise still fill at the next open. The switch is stored *first*,
     so a cancel call that fails still leaves the system halted.
+
+    The cancel waits for any tick in flight. That tick re-reads the switch
+    before each order, so it places nothing new once the switch is stored, but
+    an order it was already submitting would land after an immediate cancel
+    and stay working at the venue.
     """
+    from api import trading
     from api.broker import get_broker
 
     state = await db.set_kill_switch(req.engaged, req.reason)
     canceled: list[str] = []
     if req.engaged:
-        canceled = await get_broker().cancel_open_orders()
+        async with trading.tick_lock():
+            canceled = await get_broker().cancel_open_orders()
     return {**state, "canceled_orders": canceled}
 
 

@@ -330,7 +330,9 @@ _tick_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]
 )
 
 
-def _tick_lock() -> asyncio.Lock:
+def tick_lock() -> asyncio.Lock:
+    """The lock every tick holds. The kill switch takes it too, to cancel only
+    once a tick in flight has placed everything it is going to place."""
     loop = asyncio.get_running_loop()
     lock = _tick_locks.get(loop)
     if lock is None:
@@ -345,7 +347,7 @@ def new_client_order_id(intent_id: int) -> str:
 
 async def run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
     """Execute one tick of the trading loop, serialized against every other tick."""
-    async with _tick_lock():
+    async with tick_lock():
         return await _run_tick(plan_id, items, broker)
 
 
@@ -420,7 +422,7 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
 
         if item.get("options"):
             results.append(await _tick_options_item(
-                plan_id, item, latest, broker, limits, kill_switch, today,
+                plan_id, item, latest, broker, limits, today,
             ))
             continue
 
@@ -430,7 +432,6 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
         allow_short = item.get("allow_short", False)
 
         position = await db.get_position(plan_id, symbol, strategy_key)
-        held = position["qty"] if position else 0.0
         intent = decide(
             signal, position, close, cash_allocation, symbol, strategy_key,
             target=latest.get("target"), lot=item.get("lot", 1.0),
@@ -441,39 +442,11 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
 
         intent_dict = None
         if intent is not None:
-            # ── Risk chokepoint: nothing reaches the broker without passing here ──
-            stats = await db.daily_stats(plan_id, today)
-            decision = risk.evaluate(
-                side=intent.side,
-                qty=intent.qty,
-                price=intent.price,
-                limits=limits,
-                stats=stats,
-                kill_switch=kill_switch,
-                require_limits=broker.requires_limits,
-                held_qty=held,
+            status, decision, order, pnl = await _gate_and_submit(
+                plan_id, intent, position, broker,
+                signal=signal, signal_date=latest["date"], limits=limits, today=today,
                 allow_short=allow_short,
             )
-
-            order = None
-            pnl = None
-            if not decision.allowed:
-                # A pre-trade rejection never left the process: logged for the
-                # audit trail, free against the daily order budget.
-                status = decision.status
-                await db.record_intent(
-                    plan_id=plan_id, symbol=symbol, strategy=strategy_key,
-                    side=intent.side, qty=intent.qty, price=intent.price,
-                    signal=signal, reason=intent.reason, status=status,
-                    reached_broker=False, signal_date=latest["date"],
-                )
-            else:
-                order, pnl = await _submit_write_ahead(
-                    plan_id, symbol, strategy_key, signal, latest["date"],
-                    intent, position, broker,
-                )
-                status = order.status
-
             intent_dict = {
                 "side": intent.side,
                 "qty": intent.qty,
@@ -548,7 +521,7 @@ def _today() -> date:
     return datetime.now(ZoneInfo("America/New_York")).date()
 
 
-async def _tick_options_item(plan_id, item, latest, broker, limits, kill_switch, today) -> dict:
+async def _tick_options_item(plan_id, item, latest, broker, limits, today) -> dict:
     """Express one item's target through long calls or puts (see api.options)."""
     symbol, strategy_key = item["symbol"], item["strategy_key"]
     result = {
@@ -585,31 +558,73 @@ async def _tick_options_item(plan_id, item, latest, broker, limits, kill_switch,
             symbol=o.symbol, side=o.side, qty=o.qty, price=price, reason=o.reason,
             strategy=strategy_key, asset_class="option", limit_price=o.limit_price,
         )
-        stats = await db.daily_stats(plan_id, today)
-        decision = risk.evaluate(
-            side=o.side, qty=o.qty, price=price, limits=limits, stats=stats,
-            kill_switch=kill_switch, require_limits=broker.requires_limits,
-            held_qty=position["qty"] if position else 0.0,
+        status, decision, order, pnl = await _gate_and_submit(
+            plan_id, intent, position, broker,
+            signal=latest["signal"], signal_date=latest["date"], limits=limits, today=today,
             multiplier=opt.MULTIPLIER, instrument="option",
         )
         entry = {"symbol": o.symbol, "side": o.side, "qty": o.qty, "limit_price": o.limit_price,
                  "reason": o.reason, "allowed": decision.allowed,
-                 "rejected_reason": decision.reason, "realized_pnl": None}
-        if not decision.allowed:
-            await db.record_intent(
-                plan_id=plan_id, symbol=o.symbol, strategy=strategy_key, side=o.side,
-                qty=o.qty, price=price, signal=latest["signal"], reason=o.reason,
-                status=decision.status, reached_broker=False, signal_date=latest["date"],
-            )
-            entry["status"] = decision.status
-        else:
-            order, pnl = await _submit_write_ahead(
-                plan_id, o.symbol, strategy_key, latest["signal"], latest["date"],
-                intent, position, broker,
-            )
-            entry.update(status=order.status, realized_pnl=pnl, order=order.to_dict())
+                 "rejected_reason": decision.reason, "realized_pnl": pnl, "status": status}
+        if order is not None:
+            entry["order"] = order.to_dict()
         result["orders"].append(entry)
     return result
+
+
+async def _gate_and_submit(
+    plan_id: str,
+    intent: OrderIntent,
+    position: dict | None,
+    broker: Broker,
+    *,
+    signal: str,
+    signal_date: str,
+    limits: dict,
+    today: str,
+    allow_short: bool = False,
+    multiplier: float = 1.0,
+    instrument: str = "equity",
+):
+    """The risk chokepoint, then the venue: nothing reaches a broker another way.
+
+    The kill switch is read here, once per order, not once per tick: an
+    operator who halts while a tick is submitting must stop the orders that
+    tick has yet to place.
+
+    A pre-trade rejection never left the process: it is logged for the audit
+    trail and is free against the daily order budget.
+
+    Returns (status, decision, order, realized_pnl); order and PnL are None
+    when risk refused the order.
+    """
+    decision = risk.evaluate(
+        side=intent.side,
+        qty=intent.qty,
+        price=intent.price,
+        limits=limits,
+        stats=await db.daily_stats(plan_id, today),
+        kill_switch=await db.get_kill_switch(),
+        require_limits=broker.requires_limits,
+        held_qty=position["qty"] if position else 0.0,
+        allow_short=allow_short,
+        multiplier=multiplier,
+        instrument=instrument,
+    )
+    if not decision.allowed:
+        await db.record_intent(
+            plan_id=plan_id, symbol=intent.symbol, strategy=intent.strategy,
+            side=intent.side, qty=intent.qty, price=intent.price,
+            signal=signal, reason=intent.reason, status=decision.status,
+            reached_broker=False, signal_date=signal_date,
+        )
+        return decision.status, decision, None, None
+
+    order, pnl = await _submit_write_ahead(
+        plan_id, intent.symbol, intent.strategy, signal, signal_date,
+        intent, position, broker,
+    )
+    return order.status, decision, order, pnl
 
 
 async def _submit_write_ahead(
