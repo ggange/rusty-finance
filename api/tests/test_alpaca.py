@@ -131,6 +131,60 @@ def test_a_get_is_retried_once_on_a_server_error(creds):
     assert len(calls) == 2
 
 
+# The trading client (async) and the data provider (sync) must retry alike:
+# one retry for a GET on a server or transport error, none for a 4xx.
+
+def _trading_get(creds, handler):
+    venue = Venue().on("GET", "/v2/account", handler)
+    return venue, lambda: run(client(creds, venue).account())
+
+
+def _data_get(creds, handler):
+    venue = Venue().on("GET", "/v2/stocks/AAPL/bars", handler)
+    return venue, lambda: provider(creds, venue).fetch_daily("AAPL", "2026-12-01")
+
+
+GETS = pytest.mark.parametrize("make", [_trading_get, _data_get], ids=["trading", "data"])
+OK = {"status": "ACTIVE", "bars": [], "next_page_token": None}
+
+
+@GETS
+def test_a_get_recovers_from_one_server_error(creds, make):
+    venue, call = make(creds, lambda r: httpx.Response(503) if len(venue.requests) == 1 else OK)
+    call()
+    assert len(venue.requests) == 2
+
+
+@GETS
+def test_a_get_gives_up_after_two_server_errors(creds, make):
+    venue, call = make(creds, lambda r: httpx.Response(503, text="down"))
+    with pytest.raises(alpaca.AlpacaUnavailable) as e:
+        call()
+    assert e.value.status_code == 503
+    assert len(venue.requests) == 2
+
+
+@GETS
+def test_a_get_retries_a_transport_error_once_then_is_unavailable(creds, make):
+    def unreachable(r):
+        raise httpx.ConnectError("connection refused", request=r)
+
+    venue, call = make(creds, unreachable)
+    with pytest.raises(alpaca.AlpacaUnavailable) as e:
+        call()
+    assert (e.value.status_code, e.value.message) == (0, "ConnectError")
+    assert len(venue.requests) == 2
+
+
+@GETS
+def test_a_client_error_is_not_retried(creds, make):
+    venue, call = make(creds, lambda r: httpx.Response(422, json={"message": "bad request"}))
+    with pytest.raises(alpaca.AlpacaError) as e:
+        call()
+    assert not isinstance(e.value, alpaca.AlpacaUnavailable)
+    assert len(venue.requests) == 1
+
+
 def test_a_post_is_never_retried(creds):
     venue = Venue().on("POST", "/v2/orders", lambda r: httpx.Response(503))
     broker = alpaca.AlpacaPaperBroker(client(creds, venue))
