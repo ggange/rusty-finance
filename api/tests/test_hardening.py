@@ -146,6 +146,32 @@ def test_lost_submit_is_recovered_by_client_order_id_on_next_tick(db_path):
     assert result["reconciliation"]["in_sync"] is True
 
 
+def test_the_persistent_paper_venue_recovers_a_lost_submit_after_a_restart(db_path):
+    """The soak venue books the fill in SQLite, then the process dies before our
+    side commits. It could not look orders up by client id, so the restarted
+    tick closed the order as "never reached venue" while the venue held the
+    shares: permanent reconciliation drift on the broker meant for soaks."""
+    from api.broker import PersistentPaperBroker
+
+    class DiesAfterVenueBooks(PersistentPaperBroker):
+        async def submit(self, intent):
+            await super().submit(intent)
+            raise TimeoutError("process killed before the response was handled")
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(tick("p", DiesAfterVenueBooks()))
+
+    restarted = PersistentPaperBroker()  # a fresh process: nothing held in memory
+    result = asyncio.run(tick("p", restarted))
+
+    [order] = asyncio.run(db.list_orders(plan_id="p"))
+    assert order["status"] == "filled"
+    assert order["broker_order_id"].startswith("paper_sim-")
+    [position] = asyncio.run(db.list_positions("p"))
+    assert position["qty"] > 0
+    assert result["reconciliation"]["in_sync"] is True
+
+
 def test_submit_the_venue_never_saw_becomes_rejected(db_path):
     class NeverArrives(SimulatedPaperBroker):
         async def submit(self, intent):

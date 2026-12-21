@@ -260,6 +260,7 @@ class PersistentPaperBroker(Broker):
             await db.venue_record_order(
                 oid, self.name, intent.symbol, intent.side, intent.qty,
                 order.status, reason=order.reason, signal_price=intent.price,
+                client_order_id=intent.client_order_id,
             )
             return order
 
@@ -279,7 +280,7 @@ class PersistentPaperBroker(Broker):
         await db.venue_record_order(
             oid, self.name, intent.symbol, intent.side, intent.qty, status,
             filled_qty=filled, avg_fill_price=order.avg_fill_price,
-            signal_price=intent.price,
+            signal_price=intent.price, client_order_id=intent.client_order_id,
         )
         if filled > 0:
             await db.venue_apply_fill(self.name, intent.symbol, intent.side, filled, price)
@@ -294,22 +295,33 @@ class PersistentPaperBroker(Broker):
     async def get_order(self, broker_order_id: str) -> BrokerOrder | None:
         import api.db as db
 
-        row = await db.venue_get_order(broker_order_id)
-        if row is None:
-            return None
-        return BrokerOrder(
-            broker_order_id=row["broker_order_id"],
-            status=row["status"],
-            filled_qty=row["filled_qty"],
-            avg_fill_price=row["avg_fill_price"],
-            reason=row["reason"],
-            ts=row["updated_at"],
+        return _venue_row_to_order(await db.venue_get_order(broker_order_id))
+
+    async def get_order_by_client_id(self, client_order_id: str) -> BrokerOrder | None:
+        """Survives a restart: the venue's books, and this key, are in SQLite."""
+        import api.db as db
+
+        return _venue_row_to_order(
+            await db.venue_get_order_by_client_id(self.name, client_order_id)
         )
 
     async def list_positions(self) -> list[dict]:
         import api.db as db
 
         return await db.venue_positions(self.name)
+
+
+def _venue_row_to_order(row: dict | None) -> BrokerOrder | None:
+    if row is None:
+        return None
+    return BrokerOrder(
+        broker_order_id=row["broker_order_id"],
+        status=row["status"],
+        filled_qty=row["filled_qty"],
+        avg_fill_price=row["avg_fill_price"],
+        reason=row["reason"],
+        ts=row["updated_at"],
+    )
 
 
 class SimulatedPaperBroker(Broker):
