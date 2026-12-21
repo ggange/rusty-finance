@@ -146,7 +146,7 @@ def plan_orders(target: Optional[float], held: list[dict], chain: dict, underlyi
         m = _quote(chain.get(symbol, {}))
         return limit_price(m) if m else None  # unquoted: close at market
 
-    orders, kept = [], None
+    orders, candidates = [], []
     for pos in held:
         if pos["qty"] <= 0:
             continue
@@ -162,7 +162,18 @@ def plan_orders(target: Optional[float], held: list[dict], chain: dict, underlyi
         if why:
             orders.append(OptionOrder(pos["symbol"], "sell", pos["qty"], mid_of(pos["symbol"]), why))
         else:
-            kept = pos
+            candidates.append((c.expiry, pos))
+
+    # The target is one position. If more than one contract still qualifies (a
+    # roll whose close expired unfilled leaves old and new both held), keep the
+    # furthest-dated, which rolls last, and close the others.
+    kept = None
+    if candidates:
+        candidates.sort(key=lambda ep: (ep[0], ep[1]["symbol"]))
+        kept = candidates[-1][1]
+        for _, pos in candidates[:-1]:
+            orders.append(OptionOrder(pos["symbol"], "sell", pos["qty"], mid_of(pos["symbol"]),
+                                      f"close: consolidate into {kept['symbol']}"))
 
     if want is None:
         return orders

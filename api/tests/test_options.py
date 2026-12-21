@@ -110,6 +110,22 @@ def test_a_contract_near_expiry_is_rolled():
     assert "roll" in close.reason
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_held_calls_collapse_into_the_furthest_dated(reverse):
+    # A roll whose close expired unfilled leaves the old and the new call held.
+    # The target is one position: keep the later expiry, resize it, close the rest.
+    old = {"symbol": "AAPL270115C00210000", "qty": 2.0, "avg_price": 2.0}   # 28 DTE
+    new = {"symbol": "AAPL270219C00210000", "qty": 3.0, "avg_price": 4.0}   # 63 DTE
+    held = [new, old] if reverse else [old, new]
+    orders = plan(0.5, held)
+    # 0.5 × 1,000 / (4.2 × 100) → 1 contract wanted of the kept call.
+    assert [(o.symbol, o.side, o.qty) for o in orders] == [
+        ("AAPL270115C00210000", "sell", 2.0),
+        ("AAPL270219C00210000", "sell", 2.0),
+    ]
+    assert "AAPL270219C00210000" in orders[0].reason
+
+
 def test_no_target_means_no_orders():
     assert plan(None, [HELD_CALL]) == []
 
