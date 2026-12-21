@@ -1,4 +1,5 @@
 import asyncio
+import bisect
 import json
 import weakref
 from dataclasses import dataclass
@@ -414,9 +415,9 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
             )))
             continue
 
-        candles_json = candles_to_json(candles)
-        raw = bt.latest_signal(strategy_json, candles_json)
-        latest = json.loads(raw)
+        # The strategy runs over the whole history: off the loop, or a slow
+        # Python strategy freezes every request and the scheduler with it.
+        latest = await asyncio.to_thread(_latest_signal, strategy_json, candles)
         signal = latest["signal"]
         close = latest["close"]
 
@@ -479,6 +480,10 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
         "synced_orders": synced,
         "reconciliation": await reconcile(plan_id, broker),
     }
+
+
+def _latest_signal(strategy_json: str, candles: list[dict]) -> dict:
+    return json.loads(bt.latest_signal(strategy_json, candles_to_json(candles)))
 
 
 def _skipped(item: dict, reason: str) -> dict:
@@ -717,7 +722,10 @@ async def soak_report(plan_id: str | None = None) -> dict:
 
     vs_close: list[float] = []
     vs_open: list[float] = []
-    bars: dict[str, list[dict]] = {}
+    # Read every needed history in one go, off the loop.
+    bars = await asyncio.to_thread(
+        _histories, {o["symbol"] for o in filled if o["avg_fill_price"] and o["signal_date"]},
+    )
     for order in filled:
         fill = order["avg_fill_price"]
         if not fill:
@@ -764,20 +772,30 @@ def _bps_summary(samples: list[float]) -> dict:
     }
 
 
-def _next_open(cache: dict, symbol: str, signal_date: str | None) -> float | None:
-    """Open of the first bar dated after `signal_date`, or None if not yet known."""
-    if not signal_date:
-        return None
-    if symbol not in cache:
+def _histories(symbols) -> dict[str, tuple[list[str], list[float]]]:
+    """(dates, opens) of each symbol's stored bars, for `_next_open`.
+
+    Blocking file reads: call it off the event loop. A missing or unreadable
+    file is an empty history, so its samples simply don't appear yet.
+    """
+    out = {}
+    for symbol in symbols:
         path = _data_dir() / f"{symbol}.csv"
         try:
-            cache[symbol] = _read_csv_candles(path) if path.is_file() else []
+            candles = _read_csv_candles(path) if path.is_file() else []
         except Exception:
-            cache[symbol] = []
-    for candle in cache[symbol]:
-        if candle["date"] > signal_date:
-            return candle["open"]
-    return None
+            candles = []
+        out[symbol] = ([c["date"] for c in candles], [c["open"] for c in candles])
+    return out
+
+
+def _next_open(histories: dict, symbol: str, signal_date: str | None) -> float | None:
+    """Open of the first bar dated after `signal_date`, or None if not yet known."""
+    if not signal_date or symbol not in histories:
+        return None
+    dates, opens = histories[symbol]
+    i = bisect.bisect_right(dates, signal_date)  # stored bars are date-sorted
+    return opens[i] if i < len(dates) else None
 
 
 async def reconcile(plan_id: str | None, broker, tolerance: float = 1e-6) -> dict:

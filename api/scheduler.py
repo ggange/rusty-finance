@@ -188,7 +188,7 @@ async def run_all_plans(refresh: bool | None = None, asset_class: str | None = N
     for plan in plans:
         plan_id = plan["plan_id"]
         try:
-            resolved = trading.resolve_items(plan["items"])
+            resolved = await asyncio.to_thread(trading.resolve_items, plan["items"])
             tick = await trading.run_tick(plan_id, resolved, broker)
             plan_results.append({"plan_id": plan_id, "status": "ok", **tick})
         except Exception as e:
