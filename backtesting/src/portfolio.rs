@@ -414,6 +414,12 @@ impl Portfolio {
     pub fn exposure(&self) -> &[ExposurePoint] { &self.exposure }
     pub fn trades(&self) -> &[TradeRecord] { &self.trades }
     pub fn cash(&self) -> f64 { self.cash }
+
+    /// Consume the portfolio, handing over its recorded series without copying:
+    /// `(equity_curve, trades, exposure)`.
+    pub fn into_series(self) -> (Vec<EquityPoint>, Vec<TradeRecord>, Vec<ExposurePoint>) {
+        (self.equity_curve, self.trades, self.exposure)
+    }
 }
 
 #[cfg(test)]

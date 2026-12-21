@@ -344,7 +344,8 @@ fn aggregate(
                 holdings[i] *= 1.0 + raw_returns[i][k - 1];
             }
         }
-        let adj_navs = holdings.clone();
+        // Read-only until the rebalance below resets `holdings`: a borrow, not a copy.
+        let adj_navs = &holdings;
         let total: f64 = adj_navs.iter().sum();
 
         // `k` dates means k−1 returns are available strictly before this bar.
@@ -426,12 +427,11 @@ fn aggregate(
     // Per-asset return series for risk analytics. Returns are scale-invariant,
     // so the raw series is what RiskMetrics wants — rebalance-adjusted levels
     // would inject artificial jumps at each rebalance date.
-    let asset_returns: Vec<Vec<f64>> = raw_returns.clone();
     let symbols: Vec<String> = assets.iter().map(|a| a.symbol.clone()).collect();
     // Risk analytics describe the allocation actually in force at the end, which
     // under a solving policy is not the manual weight vector.
     let risk = RiskMetrics::compute_with(
-        &symbols, &asset_returns, &targets, &equity_curve, periods_per_year,
+        &symbols, &raw_returns, &targets, &equity_curve, periods_per_year,
     );
 
     // Concatenate all trades for portfolio-level trade stats (win_rate, count).

@@ -63,14 +63,17 @@ impl Strategy for MovingAverageCrossover {
             return Signal::Hold;
         }
 
-        let long_slice: Vec<f64> = self.prices.iter().copied().collect();
-        let short_slice = &long_slice[self.long_window - self.short_window..];
+        // Averages read the window straight from the deque, in order, rather
+        // than through a per-bar copy: the same sums, bit for bit, no allocation.
+        let short_start = self.long_window - self.short_window;
+        let long = || self.prices.iter().copied();
+        let short = || self.prices.iter().copied().skip(short_start);
 
         let (short_avg, long_avg) = match self.ma_type {
             MAType::EMA => {
                 let ema_long = match self.ema_long {
                     None => {
-                        let seed = sma(&long_slice);
+                        let seed = sma(long());
                         self.ema_long = Some(seed);
                         seed
                     }
@@ -83,7 +86,7 @@ impl Strategy for MovingAverageCrossover {
                 };
                 let ema_short = match self.ema_short {
                     None => {
-                        let seed = sma(short_slice);
+                        let seed = sma(short());
                         self.ema_short = Some(seed);
                         seed
                     }
@@ -96,8 +99,8 @@ impl Strategy for MovingAverageCrossover {
                 };
                 (ema_short, ema_long)
             }
-            MAType::SMA => (sma(short_slice), sma(&long_slice)),
-            MAType::WMA => (wma(short_slice), wma(&long_slice)),
+            MAType::SMA => (sma(short()), sma(long())),
+            MAType::WMA => (wma(short()), wma(long())),
         };
 
         let curr_rel = short_avg.partial_cmp(&long_avg).unwrap_or(Ordering::Equal);
@@ -111,12 +114,13 @@ impl Strategy for MovingAverageCrossover {
     }
 }
 
-fn sma(prices: &[f64]) -> f64 {
-    prices.iter().sum::<f64>() / prices.len() as f64
+fn sma(prices: impl ExactSizeIterator<Item = f64>) -> f64 {
+    let n = prices.len();
+    prices.sum::<f64>() / n as f64
 }
 
-fn wma(prices: &[f64]) -> f64 {
-    let (sum, weight_sum) = prices.iter().enumerate().fold((0.0, 0.0), |(s, ws), (i, &p)| {
+fn wma(prices: impl Iterator<Item = f64>) -> f64 {
+    let (sum, weight_sum) = prices.enumerate().fold((0.0, 0.0), |(s, ws), (i, p)| {
         let w = (i + 1) as f64;
         (s + p * w, ws + w)
     });

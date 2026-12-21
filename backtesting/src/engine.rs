@@ -140,13 +140,9 @@ impl<S: Strategy> BacktestEngine<S> {
             ),
             _ => Benchmark { total_return: 0.0, cagr: 0.0 },
         };
-        BacktestResult {
-            equity_curve: self.portfolio.equity_curve().to_vec(),
-            trades: self.portfolio.trades().to_vec(),
-            metrics,
-            benchmark,
-            exposure: self.portfolio.exposure().to_vec(),
-        }
+        // The engine is consumed: move the series out rather than copy them.
+        let (equity_curve, trades, exposure) = self.portfolio.into_series();
+        BacktestResult { equity_curve, trades, metrics, benchmark, exposure }
     }
 }
 
