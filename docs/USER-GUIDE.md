@@ -51,7 +51,7 @@ Other entry points:
 
 | Command | What it does |
 |---|---|
-| `make test` | Rust tests, Python tests, frontend type-check + build |
+| `make test` | Rust tests, Python tests, frontend unit tests, frontend type-check + build |
 | `make bindings` | Rebuild Rust→Python bindings. **Run after any `.rs` edit** |
 | `make fetch TICKER=TSLA` | Download one ticker's OHLCV into `data/datasets/` |
 | `make fetch-all` | AAPL MSFT GOOG SPY NVDA, 2020–2024 |

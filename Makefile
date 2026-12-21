@@ -17,7 +17,7 @@ help:
 	@echo "  make setup          Create .venv and install all dependencies (run once)"
 	@echo "  make bindings       Rebuild Rust→Python bindings (run after Rust changes)"
 	@echo "  make dev            Build bindings + start API + Vite dev server"
-	@echo "  make test           Run all tests: cargo, pytest, tsc+vite build"
+	@echo "  make test           Run all tests: cargo, pytest, vitest, tsc+vite build"
 	@echo "  make build          Production frontend build only"
 	@echo "  make fetch          Fetch real OHLCV for one ticker (TICKER=AAPL)"
 	@echo "  make fetch-all      Fetch AAPL MSFT GOOG SPY NVDA for 2020-2024"
@@ -49,6 +49,9 @@ test:
 	@if [ ! -f "$(PYTHON)" ]; then echo "ERROR: .venv not found. Run 'make setup' first."; exit 1; fi
 	cd backtesting-py && $(MATURIN) develop --quiet
 	$(VENV)/bin/pytest api/tests/ -v
+	@echo ""
+	@echo "→ Frontend unit tests..."
+	cd frontend && npm run test:run
 	@echo ""
 	@echo "→ Frontend type-check + build..."
 	cd frontend && npm run build
