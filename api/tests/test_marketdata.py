@@ -148,6 +148,60 @@ def test_failed_refetch_keeps_the_old_history(tmp_path):
 
 # ─── Provider selection ───────────────────────────────────────────────────────
 
+# ─── Bars still forming ───────────────────────────────────────────────────────
+
+def _at(iso: str):
+    from datetime import datetime
+
+    return datetime.fromisoformat(iso)
+
+
+def test_crypto_bar_of_the_current_utc_day_is_not_stored(tmp_path):
+    """The crypto job runs at 00:05 UTC, when the provider already has a bar
+    for the new day holding five minutes of trading. Stored, the strategy
+    decides on it as if it were a settled daily close."""
+    history = [bar("2026-01-01", 100), bar("2026-01-02", 101), bar("2026-01-03", 101.2)]
+    res = md.fetch_incremental("BTC-USD", tmp_path, FakeProvider(history),
+                               now=_at("2026-01-03T00:05:00+00:00"))
+    assert res["status"] == "ok"
+    assert md.read_csv(tmp_path / "BTC-USD.csv")[-1]["date"] == "2026-01-02"
+
+
+def test_a_skipped_forming_bar_does_not_force_a_refetch_the_next_day(tmp_path):
+    """A stored partial bar no longer matched the settled one a day later, so
+    every crypto refresh threw away and refetched the whole history."""
+    day1 = [bar("2026-01-01", 100), bar("2026-01-02", 101), bar("2026-01-03", 101.2)]
+    md.fetch_incremental("BTC-USD", tmp_path, FakeProvider(day1),
+                         now=_at("2026-01-03T00:05:00+00:00"))
+    day2 = day1[:2] + [bar("2026-01-03", 104), bar("2026-01-04", 104.1)]
+    res = md.fetch_incremental("BTC-USD", tmp_path, FakeProvider(day2),
+                               now=_at("2026-01-04T00:05:00+00:00"))
+    assert res["status"] == "ok"
+    assert [b["date"] for b in md.read_csv(tmp_path / "BTC-USD.csv")][-2:] == [
+        "2026-01-02", "2026-01-03",
+    ]
+    assert md.read_csv(tmp_path / "BTC-USD.csv")[-1]["close"] == 104
+
+
+def test_equity_bar_of_today_is_kept_only_after_the_new_york_close(tmp_path):
+    history = [bar("2026-03-02", 10), bar("2026-03-03", 11)]
+    midday = md.fetch_incremental("AAA", tmp_path, FakeProvider(history),
+                                  now=_at("2026-03-03T12:00:00-05:00"))
+    assert midday["end"] == "2026-03-02"
+
+    after = md.fetch_incremental("AAA", tmp_path, FakeProvider(history),
+                                 now=_at("2026-03-03T16:30:00-05:00"))
+    assert after["end"] == "2026-03-03"
+
+
+def test_an_explicit_range_fetch_also_skips_the_forming_bar(tmp_path):
+    history = [bar("2026-03-02", 10), bar("2026-03-03", 11)]
+    res = md.fetch_range("AAA", tmp_path, "2026-03-01", None, FakeProvider(history),
+                         now=_at("2026-03-03T12:00:00-05:00"))
+    assert res["end"] == "2026-03-02"
+    assert md.read_csv(tmp_path / "AAA.csv")[-1]["date"] == "2026-03-02"
+
+
 def test_default_provider_is_yfinance(monkeypatch):
     monkeypatch.delenv("RUSTY_FINANCE_DATA_PROVIDER", raising=False)
     assert md.provider_from_env().name == "yfinance"

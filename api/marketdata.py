@@ -27,13 +27,18 @@ from __future__ import annotations
 import csv
 import logging
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_START = "2020-01-01"
+
+NEW_YORK = ZoneInfo("America/New_York")
+#: When an equity day's bar is final: the regular-session close in New York.
+EQUITY_CLOSE = time(16, 0)
 
 #: Relative difference in the overlapping bar's close beyond which stored
 #: history is treated as differently adjusted and refetched in full. Large
@@ -100,6 +105,32 @@ def merge_bars(old: list[dict], new: list[dict]) -> list[dict]:
     return [by_date[d] for d in sorted(by_date)]
 
 
+def settled(bars: list[dict], asset_class: str, now: datetime) -> list[dict]:
+    """`bars` without the one whose session is still trading.
+
+    Providers serve the current day's bar while it is forming. Stored, a
+    strategy decides on it as if it were a daily close, and once the day
+    settles the stored copy no longer matches, so `history_is_stale` throws the
+    whole history away. Crypto days are UTC days that end at midnight; an
+    equity day ends at the New York close (early closes end sooner, so this
+    errs on the safe side).
+    """
+    if asset_class == "crypto":
+        today = now.astimezone(timezone.utc).date()
+        return [b for b in bars if b["date"] < today.isoformat()]
+    ny = now.astimezone(NEW_YORK)
+    if ny.time() >= EQUITY_CLOSE:
+        return [b for b in bars if b["date"] <= ny.date().isoformat()]
+    return [b for b in bars if b["date"] < ny.date().isoformat()]
+
+
+def _asset_class(symbol: str) -> str:
+    # Imported here so this module stays standard-library-only at import time.
+    from api.assets import asset_for
+
+    return asset_for(f"{symbol}.csv").asset_class
+
+
 def history_is_stale(stored_last: dict, fresh: list[dict]) -> bool:
     """Whether `fresh` re-expresses `stored_last` at a different price level.
 
@@ -119,7 +150,8 @@ def history_is_stale(stored_last: dict, fresh: list[dict]) -> bool:
 # ─── Refresh ──────────────────────────────────────────────────────────────────
 
 def fetch_incremental(
-    symbol: str, out_dir: Path, provider: Provider | None = None, end: str | None = None
+    symbol: str, out_dir: Path, provider: Provider | None = None, end: str | None = None,
+    *, asset_class: str | None = None, now: datetime | None = None,
 ) -> dict:
     """Bring one symbol's CSV up to date.
 
@@ -127,13 +159,17 @@ def fetch_incremental(
     price no longer matches — a split, a dividend, a different provider — the
     stored history is replaced by a full refetch over the same date range.
     Existing data is never destroyed on failure: on an error or an empty
-    response the CSV is left exactly as it was.
+    response the CSV is left exactly as it was. A bar whose session is still
+    trading at `now` is never stored (see `settled`); `asset_class` defaults to
+    what the asset registry says the symbol is.
 
     Returns {ticker, status, added, total, start, end, provider} where status
     is "ok" | "refetched" | "no_data" | "error" (with "error" holding a message).
     """
     provider = provider or provider_from_env()
     t = symbol.upper()
+    now = now or datetime.now(timezone.utc)
+    asset_class = asset_class or _asset_class(t)
     path = out_dir / f"{t}.csv"
     existing = read_csv(path)
     before = len(existing)
@@ -154,7 +190,7 @@ def fetch_incremental(
 
     start = existing[-1]["date"] if existing else DEFAULT_START
     try:
-        fresh = provider.fetch_daily(t, start, end)
+        fresh = settled(provider.fetch_daily(t, start, end), asset_class, now)
     except Exception as e:  # network/API failure: keep what we have
         logger.warning("%s: fetch from %s failed: %s — keeping existing data", t, provider.name, e)
         return result("error", existing, str(e))
@@ -169,7 +205,7 @@ def fetch_incremental(
             t, provider.name, existing[-1]["date"],
         )
         try:
-            full = provider.fetch_daily(t, existing[0]["date"], end)
+            full = settled(provider.fetch_daily(t, existing[0]["date"], end), asset_class, now)
         except Exception as e:
             return result("error", existing, str(e))
         if not full:
@@ -183,12 +219,19 @@ def fetch_incremental(
 
 
 def fetch_range(symbol: str, out_dir: Path, start: str, end: str | None,
-                provider: Provider | None = None) -> dict:
-    """Fetch an explicit date range and overwrite the symbol's CSV."""
+                provider: Provider | None = None, *, asset_class: str | None = None,
+                now: datetime | None = None) -> dict:
+    """Fetch an explicit date range and overwrite the symbol's CSV.
+
+    Like `fetch_incremental`, never stores a bar that is still forming."""
     provider = provider or provider_from_env()
     t = symbol.upper()
     try:
-        bars = provider.fetch_daily(t, start, end)
+        bars = settled(
+            provider.fetch_daily(t, start, end),
+            asset_class or _asset_class(t),
+            now or datetime.now(timezone.utc),
+        )
     except Exception as e:
         return {"ticker": t, "status": "error", "error": str(e), "total": 0}
     if not bars:
