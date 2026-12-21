@@ -382,6 +382,12 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
     if broker.requires_limits:
         drifted = {d["symbol"]: d for d in (await reconcile(plan_id, broker))["drift"]}
 
+    # Orders the venue is still working (read after the sync above, so anything
+    # it just finished is no longer here). Their shares are not in the ledger
+    # yet, so deciding now would size against a position that is about to
+    # change — and buy the same thing twice.
+    working = await db.list_open_orders(plan_id)
+
     for item in items:
         symbol = item["symbol"]
         strategy_key = item["strategy_key"]
@@ -391,14 +397,19 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
 
         if symbol in drifted:
             d = drifted[symbol]
-            results.append({
-                "symbol": symbol, "asset_class": item.get("asset_class", "equity"),
-                "signal": None, "target": None, "date": None, "close": None, "intent": None,
-                "skipped": (
-                    f"reconciliation drift: ledger {d['ledger_qty']:g} vs broker "
-                    f"{d['broker_qty']:g}; no orders until reconciled"
-                ),
-            })
+            results.append(_skipped(item, (
+                f"reconciliation drift: ledger {d['ledger_qty']:g} vs broker "
+                f"{d['broker_qty']:g}; no orders until reconciled"
+            )))
+            continue
+
+        pending = _working_order_for(item, working)
+        if pending is not None:
+            results.append(_skipped(item, (
+                f"order {pending['id']} ({pending['side']} {pending['qty']:g} "
+                f"{pending['symbol']}, {pending['status']}) still working at the venue; "
+                "no new orders until it finishes"
+            )))
             continue
 
         candles_json = candles_to_json(candles)
@@ -495,6 +506,41 @@ async def _run_tick(plan_id: str, items: list[dict], broker: Broker) -> dict:
         "synced_orders": synced,
         "reconciliation": await reconcile(plan_id, broker),
     }
+
+
+def _skipped(item: dict, reason: str) -> dict:
+    """A tick result for an item that placed no order and computed no signal.
+
+    An options item keeps the options result shape (`instrument`, `orders`).
+    """
+    result = {
+        "symbol": item["symbol"], "asset_class": item.get("asset_class", "equity"),
+        "signal": None, "target": None, "date": None, "close": None, "intent": None,
+        "skipped": reason,
+    }
+    if item.get("options"):
+        result.update(instrument="option", orders=[])
+    return result
+
+
+def _working_order_for(item: dict, open_orders: list[dict]) -> dict | None:
+    """The first open order that the item's next decision would collide with.
+
+    Matched on the item's own ledger key — symbol and strategy — since that is
+    the position the order will move. An options item trades its underlying's
+    contracts, so any open order on one of those counts.
+    """
+    symbol, strategy = item["symbol"], item["strategy_key"]
+    for row in open_orders:
+        if row["strategy"] != strategy:
+            continue
+        if item.get("options"):
+            contract = opt.parse_occ(row["symbol"])
+            if contract is not None and contract.underlying == symbol:
+                return row
+        elif row["symbol"] == symbol:
+            return row
+    return None
 
 
 def _today() -> date:

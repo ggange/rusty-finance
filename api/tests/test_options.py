@@ -223,6 +223,36 @@ def test_closing_options_realizes_pnl_with_the_multiplier(env, monkeypatch, tmp_
     assert o["realized_pnl"] == pytest.approx((3.1 - 2.1) * 2 * 100)
 
 
+def test_a_working_option_order_blocks_the_next_options_tick(env, monkeypatch):
+    """A limit at mid can sit unfilled all day. Until the venue finishes with
+    it, a second tick must not buy the same calls again: open orders on any of
+    the underlying's contracts block the options item."""
+    from api import trading
+    from api.broker import BrokerOrder
+
+    monkeypatch.setattr(trading, "_today", lambda: TODAY)
+    venue = OptionsVenue(CHAIN)
+
+    async def accept_only(intent):
+        order = BrokerOrder(f"lmt-{intent.client_order_id}", "accepted")
+        venue._orders[order.broker_order_id] = order
+        return order
+
+    venue.submit = accept_only
+    tick(venue, [options_item()])
+    r = tick(venue, [options_item()])["results"][0]
+
+    assert r["orders"] == []
+    assert "still working" in r["skipped"]
+    assert len(asyncio.run(db_open_orders())) == 1
+
+
+async def db_open_orders():
+    import api.db as db
+
+    return await db.list_open_orders("p")
+
+
 def test_options_need_a_venue_that_prices_them(env):
     from api.broker import DryRunBroker
 

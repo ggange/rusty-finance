@@ -364,6 +364,38 @@ def test_a_topped_up_exit_realizes_pnl_at_the_top_up_price(db_path, data_dir):
     assert realized == pytest.approx(15_000.0 + 17_000.0)
 
 
+def test_a_tick_does_not_reorder_while_an_order_is_still_working(db_path):
+    """An order the venue accepted but hasn't filled is not in the position
+    ledger yet, so a second tick — a manual one between the 16:30 submit and
+    the next open, say — saw a flat position and bought again. The symbol is
+    skipped until the venue finishes with the order."""
+    broker = SimulatedPaperBroker(fill_ratio=0.0)  # accepts, fills nothing yet
+    asyncio.run(trading.run_tick("p", items(), broker))
+    second = asyncio.run(trading.run_tick("p", items(), broker))
+
+    open_rows = asyncio.run(db.list_open_orders("p"))
+    assert len(open_rows) == 1
+    [r] = second["results"]
+    assert r["intent"] is None
+    assert "still working" in r["skipped"]
+
+
+def test_a_filled_order_no_longer_blocks_the_symbol(db_path):
+    """The block lasts only while the venue is working the order: once the
+    sync at the start of a tick sees it filled, the tick decides as usual."""
+    broker = SimulatedPaperBroker(fill_ratio=0.0)
+    asyncio.run(trading.run_tick("p", items(), broker))
+
+    order = broker._orders["sim-1"]
+    order.status, order.filled_qty, order.avg_fill_price = "filled", 200.0, 50.0
+    out = asyncio.run(trading.run_tick("p", items(), broker))
+
+    [r] = out["results"]
+    assert "skipped" not in r
+    assert r["intent"] is None  # long already: buy is a no-op
+    assert asyncio.run(db.get_position("p", "BUY", RSI2_KEY))["qty"] == pytest.approx(200.0)
+
+
 def test_soak_realized_pnl_includes_topped_up_fills(db_path, data_dir):
     """/trade/soak reports realized PnL from the same source as the loss cap, so
     a partial exit completed on a later tick is counted in full."""
