@@ -14,25 +14,81 @@ import pytest
 
 pytest.importorskip("backtesting_py")
 
-BIG_SWEEP = {
-    "dataset": "AAPL.csv",
-    "strategy_type": "ma_sma",
-    "param_ranges": {
-        "short_window": {"min": 2, "max": 40, "step": 1},
-        "long_window": {"min": 10, "max": 200, "step": 5},
-    },
-}
+SWEEP_SECONDS = 0.8  # long enough to straddle the 0.2 s probe with room to spare
+BIG_BARS = 20_000
+LONG = 300  # every combination's long window; shorts run 2..LONG-1
+
+
+def _write_long_series(path, n: int) -> None:
+    """A seeded random walk of `n` daily bars, so engine time scales with `n`."""
+    import csv
+    import random
+    from datetime import date, timedelta
+
+    rng = random.Random(7)
+    price, day = 100.0, date(1850, 1, 1)
+    with path.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Date", "Open", "High", "Low", "Close", "Volume"])
+        for _ in range(n):
+            price *= 1.0 + rng.gauss(0.0, 0.01)
+            w.writerow([day.isoformat(), price, price, price, price, 1000])
+            day += timedelta(days=1)
+
+
+def _sweep_lasting(seconds: float) -> dict:
+    """A /sweep request that keeps the engine busy for about `seconds`.
+
+    Debug and release builds of the bindings differ ~20x in speed, so a fixed
+    grid either finishes before the probe looks (release) or crawls (debug).
+    The grid is sized on this build from the *marginal* cost of a combination:
+    a call also pays a fixed cost (parsing the candles) that timing a single
+    combination would count as compute, undersizing the grid.
+    """
+    import json
+    import math
+
+    import backtesting_py as bt
+    from api.datasets import load_dataset
+
+    candles = json.dumps(load_dataset("BIG.csv"))
+    off = json.dumps({"enabled": False, "trials_override": None})
+
+    def timed(k: int) -> float:
+        grid = json.dumps([{"type": "ma_sma", "short_window": 2 + i, "long_window": LONG}
+                           for i in range(k)])
+        t0 = time.perf_counter()
+        bt.run_sweep(grid, candles, 10_000.0, 0.0, 0.0, "next_open", off, "equity")
+        return time.perf_counter() - t0
+
+    t1, t9 = timed(1), timed(9)
+    per_combo = max((t9 - t1) / 8, 1e-6)
+    fixed = max(t1 - per_combo, 0.0)
+    n = min(max(math.ceil((seconds - fixed) / per_combo), 2), LONG - 3)  # short 2..n+1 < LONG
+    if fixed + n * per_combo < seconds / 2:
+        pytest.skip(f"engine too fast to straddle the probe ({n} combos ≈ "
+                    f"{fixed + n * per_combo:.2f}s)")
+    return {
+        "dataset": "BIG.csv",
+        "strategy_type": "ma_sma",
+        "param_ranges": {
+            "short_window": {"min": 2, "max": 1 + n, "step": 1},
+            "long_window": {"min": LONG, "max": LONG, "step": 1},
+        },
+    }
 
 
 def test_health_answers_promptly_while_a_big_sweep_runs(monkeypatch, tmp_path):
     monkeypatch.setenv("RUSTY_FINANCE_DB", str(tmp_path / "t.db"))
-    monkeypatch.delenv("RUSTY_FINANCE_DATA_DIR", raising=False)
+    monkeypatch.setenv("RUSTY_FINANCE_DATA_DIR", str(tmp_path))
+    _write_long_series(tmp_path / "BIG.csv", BIG_BARS)
+    big_sweep = _sweep_lasting(SWEEP_SECONDS)
     from api.main import app
 
     async def scenario():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
-            sweep = asyncio.create_task(client.post("/sweep", json=BIG_SWEEP, timeout=120))
+            sweep = asyncio.create_task(client.post("/sweep", json=big_sweep, timeout=120))
             # Probe the event loop itself: a 0.2 s sleep can only wake on time if
             # the sweep isn't running on (and blocking) the loop.
             t0 = time.perf_counter()
